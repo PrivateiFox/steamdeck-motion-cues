@@ -1,5 +1,6 @@
 #include "gamescope_reshade.h"
 #include "motion_activation.h"
+#include "motion_filter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -70,12 +71,6 @@ struct SdHidFrame {
 #pragma pack(pop)
 static_assert(sizeof(SdHidFrame) == 64, "SdHidFrame must be exactly 64 bytes");
 
-struct Vec3 {
-    float x = 0.f;
-    float y = 0.f;
-    float z = 0.f;
-};
-
 struct Settings {
     int dotAmount = 4;
     float dotSize = 1.00f;  // multiplier on the spacing-derived dot radius
@@ -102,7 +97,6 @@ static constexpr float kWaveScaleMin = 0.35f;  // smallest visible size multipli
 // Dot-field physics tuning. Acceleration adds to velocity, drag bleeds it off,
 // and the cap prevents sustained acceleration from becoming uncomfortable.
 static constexpr float kDotAccelGain = 150.0f;
-static constexpr float kDotVelocityDrag = 1.0f;
 static constexpr float kDotMaxSpeed = 600.0f;
 
 static inline float clampf(float v, float lo, float hi) {
@@ -253,6 +247,7 @@ private:
     VirtualScale virtualScale = VirtualScale::Unknown;
     double quietDuration = 0.0;
     float lastGyroRate = 0.f;
+    GyroBias legacyBias;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -273,6 +268,7 @@ private:
         virtualScale = VirtualScale::Unknown;
         quietDuration = 0.0;
         lastGyroRate = 0.f;
+        legacyBias = {};
     }
 
     void scheduleRetry(double now) {
@@ -289,14 +285,9 @@ private:
                f.GyroX == 0 && f.GyroY == 0 && f.GyroZ == 0;
     }
 
-    Vec3 gyroFromFrame(const SdHidFrame &f) const {
-        if (virtualInput && virtualScale == VirtualScale::Legacy) {
-            // InputPlumber 0.78 relays Go S gyro raw counts multiplied by two.
-            constexpr float scale = 0.05f * kDegToRad;
-            return {applyDeadzone(f.GyroX * scale, kGyroDeadzoneRad),
-                    applyDeadzone(f.GyroZ * scale, kGyroDeadzoneRad),
-                    applyDeadzone(f.GyroY * scale, kGyroDeadzoneRad)};
-        }
+    Vec3 gyroFromFrame(const SdHidFrame &f, Vec3 accel, float dt) {
+        if (virtualInput && virtualScale == VirtualScale::Legacy)
+            return legacyBias.update(legacyGyro(f.GyroX,f.GyroY,f.GyroZ),accel,dt);
         return {
             applyDeadzone(f.GyroX * kGyroCountToRad, kGyroDeadzoneRad),
             applyDeadzone(f.GyroY * kGyroCountToRad, kGyroDeadzoneRad),
@@ -392,13 +383,12 @@ private:
         Vec3 accel{f.AccelX * kCountToMs2, f.AccelY * kCountToMs2, f.AccelZ * kCountToMs2};
         if (virtualInput && virtualScale == VirtualScale::Legacy) {
             // Match the axis remapping of the corrected InputPlumber Go S driver.
-            constexpr float scale = 0.0980665f;
-            accel = {f.AccelX * scale, -f.AccelZ * scale, f.AccelY * scale};
+            accel = legacyAccel(f.AccelX,f.AccelY,f.AccelZ);
         }
         const float accelMag = vecLength(accel);
         if (gravity.initialSamples == 0 && accelMag == 0.f) return false;
 
-        const Vec3 gyro = gyroFromFrame(f);
+        const Vec3 gyro = gyroFromFrame(f, accel, dt);
         const Vec3 predicted = rotateGravityByGyro(gravity.direction, gyro, dt);
         const Vec3 measured = accelMag > 0.f ? scaleVec(accel, 1.f / accelMag) : predicted;
         const Vec3 prior = gravity.initialSamples == 0 ? measured : predicted;
@@ -782,18 +772,21 @@ int main(int argc, const char *argv[]) {
         const bool ok = settings.simulateMotion || input.sample(now, lin);
         if (settings.simulateMotion && (simulateSeconds <= 0.f || now - startTime < simulateSeconds))
             lin = sampleSimulatedMotion(now - startTime);
-        const float pax = ok ? lin.x : 0.f;
-        const float pay = ok ? lin.y : 0.f;
+        const Vec3 filtered = ok ? filterHorizontal(lin) : Vec3{};
+        const float pax = filtered.x;
+        const float pay = filtered.y;
         const float response = settings.response;
         const float dotAccelGain = kDotAccelGain * response;
 
         const float frameDt = clampf(dt, 0.f, 0.250f);
         const int steps = std::max(1, (int)std::ceil(frameDt / (1.f / 60.f)));
         const float stepDt = frameDt / steps;
-        const float drag = std::exp(-kDotVelocityDrag * stepDt);
+        const float drag = std::exp(-motionDrag(std::hypot(pax,pay)) * stepDt);
         for (int step = 0; step < steps; ++step) {
             flowVelX = (flowVelX - pax * dotAccelGain * stepDt) * drag;
             flowVelY = (flowVelY + pay * dotAccelGain * stepDt) * drag;
+            if (std::hypot(pax,pay) < .005f && std::hypot(flowVelX,flowVelY) < .5f)
+                flowVelX = flowVelY = 0.f;
             const float speed = std::sqrt(flowVelX * flowVelX + flowVelY * flowVelY);
             if (speed > kDotMaxSpeed) {
                 flowVelX *= kDotMaxSpeed / speed;
