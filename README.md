@@ -4,7 +4,9 @@
 # Steam Deck Motion Cue Dots
 https://github.com/user-attachments/assets/168230e9-617b-44dc-973d-01c738e015c8
 
-A small Decky plugin that draws accelerometer-driven cue dots over games. 
+A small Decky plugin that draws accelerometer-driven cue dots over games.
+
+> This experimental fork branch adds Legion Go S support, MangoHud-compatible transparent dots, idle-power saving and an optional IMU-only vehicle-motion heuristic. Build this branch from source for those features; the upstream release linked below does not include them.
 
 ## Install
 
@@ -23,7 +25,7 @@ You need [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) insta
 
 To update, install a newer ZIP the same way. Your settings are kept. To remove the plugin, open Decky's settings, go to **Plugins** and choose **Uninstall** from the plugin's menu.
 
-The plugin runs as the `deck` user and does not ask for root. It reads motion from the controller's built-in IMU, which SteamOS already lets the `deck` user access. The release ships one native executable with GLFW 3.4 linked statically. SteamOS provides libc, libstdc++, OpenGL, X11 and the Wayland client library, so no extra packages are needed.
+The plugin runs as the `deck` user and does not ask for root. Native Steam Deck input remains supported by the original HID reader. The Legion Go S prototype reads the InputPlumber virtual controller's HID reports without writing to the controller or changing SteamOS. The legacy InputPlumber 0.78.0 scaling was tested on a Go S; other variants and newer versions need additional validation. The release ships one native executable with GLFW 3.4 linked statically. SteamOS provides libc, libstdc++, OpenGL, X11 and the Wayland client library, so no extra packages are needed.
 
 ### Troubleshooting
 
@@ -37,8 +39,10 @@ journalctl -u plugin_loader -f
 
 - **Enable** toggles the cue overlay for the current game.
 - **Simulate Motion** uses a looping car-like motion pattern for testing.
+- **Idle Power Saving** (optional) unloads the Gamescope shader after motion and dot drift settle, and wakes on movement. It keeps sampling the IMU at a reduced 30 Hz while idle.
+- **Auto Vehicle Motion (Experimental)** (optional) activates cues on sustained moderate horizontal acceleration with limited rotation/vertical impact and holds the inference through short stops. This is a local IMU-only heuristic, not validated vehicle recognition; it may misclassify handheld motion or miss smooth travel. Both options default to off.
 - **Wave Motion** makes checkerboard dots pulse in size as the field drifts.
-- **Dot Style** chooses Inverted dots, the default, which invert the game's colors underneath them so they stay visible on both light and dark scenes, or Transparent dots, drawn in the Dot Color at the chosen Transparency. Dot Color and Transparency only appear for Transparent dots. This uses gamescope's ReShade support, so it replaces any other ReShade effect and keeps gamescope compositing every frame, which costs some battery.
+- **Dot Style** chooses Inverted dots, the default, which invert the game's colors underneath them so they stay visible on both light and dark scenes, or Transparent dots, drawn in the Dot Color at the chosen Transparency. Dot Color and Transparency only appear for Transparent dots. Both styles use Gamescope's ReShade support, avoiding the external overlay slot that conflicts with MangoHud. Gamescope supports one active ReShade effect; the plugin leaves unrelated effects alone. While the cue shader is loaded, an extra full-screen pass may cost GPU time and power.
 - **Dot Color** offers presets and a custom color picker for Transparent dots.
 - **Dot Amount** controls the density of the dots.
 - **Dot Size** adjusts the size of each dot.
@@ -50,7 +54,8 @@ journalctl -u plugin_loader -f
 Install frontend dependencies and build the Decky bundle.
 
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
+pnpm run test
 pnpm run build
 ```
 
@@ -77,6 +82,19 @@ pnpm run package
 The files are written to `release/SteamDeckMotionCues-<version>.zip` and a matching `.sha256` file, where the version comes from `package.json`. Packaging checks that the renderer is a 64-bit x86 ELF executable.
 
 
+## Activation tests
+
+The idle and vehicle heuristics can be tested independently of the compositor:
+
+```sh
+c++ -std=c++17 -O2 backend/tests/motion_activation_test.cpp -o /tmp/motion_activation_test
+/tmp/motion_activation_test
+```
+
+A finite simulated test can be run in Gamescope using the renderer arguments `--simulate-motion 1 --simulate-seconds 3 --idle-power 1 --auto-vehicle 1`. A motion burst should load the shader, then unload it after the glide and quiet hold. The experimental heuristic has not been validated on a real passenger trip.
+
 ## Attribution
 - Huge shoutout to TheLogicMaster on github and their [Overlaid repo](https://github.com/TheLogicMaster/OverLaid), from which I learned how to build an overlay and integrate it into a Decky plugin.
 - Another huge shoutout to kmicki for https://github.com/kmicki/SteamDeckGyroDSU for their reverse engineering efforts to sniff the steamdeck's imu data
+
+- Legion Go S virtual-controller report format and legacy unit conversion informed by [InputPlumber](https://github.com/ShadowBlip/InputPlumber).

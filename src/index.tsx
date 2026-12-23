@@ -137,6 +137,23 @@ const Content: FC = () => {
 
             <PanelSectionRow>
                 <ToggleField
+                    checked={settings.idlePower}
+                    label="Idle Power Saving"
+                    description="Fully disable the game shader after the motion and dots settle. Wake on movement."
+                    onChange={(checked) => saveSettings({idlePower: checked})}
+                />
+            </PanelSectionRow>
+            <PanelSectionRow>
+                <ToggleField
+                    checked={settings.autoVehicle}
+                    label="Auto Vehicle Motion (Experimental)"
+                    description="Show cues after sustained vehicle-like acceleration. Uses only the IMU; may miss or misclassify motion."
+                    onChange={(checked) => saveSettings({autoVehicle: checked})}
+                />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+                <ToggleField
                     checked={settings.waveMotion}
                     label="Wave Motion"
                     description="Checkerboard dots pulse in size as the field drifts"

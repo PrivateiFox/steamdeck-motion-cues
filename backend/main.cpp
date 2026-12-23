@@ -1,12 +1,6 @@
-#include "imgui/imgui.h"
-#include "imgui/backends/imgui_impl_glfw.h"
-#include "imgui/backends/imgui_impl_opengl3.h"
-
 #include "gamescope_reshade.h"
+#include "motion_activation.h"
 
-#include <X11/X.h>
-#include <X11/Xatom.h>
-#include <X11/Xlib.h>
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
@@ -18,6 +12,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <array>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -30,10 +25,6 @@
 
 #include <GLFW/glfw3.h>
 
-#define GLFW_EXPOSE_NATIVE_X11
-#include <GLFW/glfw3native.h>
-
-static const char *GamescopeOverlayProperty = "GAMESCOPE_EXTERNAL_OVERLAY";
 
 #pragma pack(push, 1)
 struct SdHidFrame {
@@ -95,6 +86,8 @@ struct Settings {
     float colorB = 1.0f;
     bool wave = false;
     bool simulateMotion = false;
+    bool idlePower = false;
+    bool autoVehicle = false;
     bool invert = false;  // invert the game pixels under each dot via gamescope ReShade
 };
 
@@ -181,6 +174,8 @@ static Settings readSettings(int argc, const char *argv[]) {
     settings.wave = readIntFlag(argc, argv, "--wave", settings.wave ? 1 : 0) != 0;
     settings.simulateMotion = readIntFlag(argc, argv, "--simulate-motion", settings.simulateMotion ? 1 : 0) != 0;
     settings.invert = readIntFlag(argc, argv, "--invert", settings.invert ? 1 : 0) != 0;
+    settings.idlePower = readIntFlag(argc, argv, "--idle-power", settings.idlePower ? 1 : 0) != 0;
+    settings.autoVehicle = readIntFlag(argc, argv, "--auto-vehicle", settings.autoVehicle ? 1 : 0) != 0;
     return settings;
 }
 
@@ -198,9 +193,9 @@ public:
         }
         retryDelay = 1.0;
         resetFusion();
-        if (!enableGyro())
+        if (!virtualInput && !enableGyro())
             std::cerr << "Warning: IMU-enable command write failed." << std::endl;
-        std::cout << "Reading IMU from hidraw device." << std::endl;
+        std::cout << (virtualInput ? "Reading Legion Go S virtual controller IMU (read-only)." : "Reading Steam Deck IMU.") << std::endl;
         return true;
     }
 
@@ -221,6 +216,7 @@ public:
     }
 
     float gravityMagnitude() const { return gravity.magnitude; }
+    float rotationRate() const { return lastGyroRate; }
 
 private:
     static constexpr float kCountsPerG = 16384.0f;
@@ -252,6 +248,11 @@ private:
     Vec3 lastLinAccel;
     float forwardSign = 1.f;
     int zeroFrames = 0;
+    bool virtualInput = false;
+    enum class VirtualScale { Unknown, Legacy, Deck };
+    VirtualScale virtualScale = VirtualScale::Unknown;
+    double quietDuration = 0.0;
+    float lastGyroRate = 0.f;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -269,6 +270,9 @@ private:
         lastPacketTime = -1.0;
         lastLinAccel = {};
         zeroFrames = 0;
+        virtualScale = VirtualScale::Unknown;
+        quietDuration = 0.0;
+        lastGyroRate = 0.f;
     }
 
     void scheduleRetry(double now) {
@@ -285,7 +289,14 @@ private:
                f.GyroX == 0 && f.GyroY == 0 && f.GyroZ == 0;
     }
 
-    static Vec3 gyroFromFrame(const SdHidFrame &f) {
+    Vec3 gyroFromFrame(const SdHidFrame &f) const {
+        if (virtualInput && virtualScale == VirtualScale::Legacy) {
+            // InputPlumber 0.78 relays Go S gyro raw counts multiplied by two.
+            constexpr float scale = 0.05f * kDegToRad;
+            return {applyDeadzone(f.GyroX * scale, kGyroDeadzoneRad),
+                    applyDeadzone(f.GyroZ * scale, kGyroDeadzoneRad),
+                    applyDeadzone(f.GyroY * scale, kGyroDeadzoneRad)};
+        }
         return {
             applyDeadzone(f.GyroX * kGyroCountToRad, kGyroDeadzoneRad),
             applyDeadzone(f.GyroY * kGyroCountToRad, kGyroDeadzoneRad),
@@ -313,7 +324,7 @@ private:
         };
     }
 
-    void updateMagnitude(float accelMag, bool quiet) {
+    void updateMagnitude(float accelMag, bool quiet, float dt) {
         if (gravity.initialSamples < 16 && accelMag > 0.f) {
             ++gravity.initialSamples;
             gravity.magnitude += (accelMag - gravity.magnitude) / gravity.initialSamples;
@@ -324,6 +335,7 @@ private:
         // The direction check at the caller also excludes a steady horizontal brake.
         if (!quiet) {
             gravity.quietSamples = 0;
+            quietDuration = 0.0;
             return;
         }
         if (gravity.quietSamples == 0) {
@@ -334,15 +346,18 @@ private:
         gravity.quietMax = std::max(gravity.quietMax, accelMag);
         if (gravity.quietMax - gravity.quietMin > gravity.magnitude * 0.02f) {
             gravity.quietSamples = 0;
+            quietDuration = 0.0;
             return;
         }
         gravity.quietSum += accelMag;
         ++gravity.quietSamples;
-        if (gravity.quietSamples == 100) {
+        quietDuration += dt;
+        if (quietDuration >= 0.4) {
             const float mean = gravity.quietSum / gravity.quietSamples;
-            const float gain = -std::expm1(-gravity.quietSamples * kReportPeriod / kMagnitudeTau);
+            const float gain = -std::expm1(-quietDuration / kMagnitudeTau);
             gravity.magnitude += gain * (mean - gravity.magnitude);
             gravity.quietSamples = 0;
+            quietDuration = 0.0;
         }
     }
 
@@ -365,7 +380,21 @@ private:
     }
 
     bool processFrame(const SdHidFrame &f, float dt, bool contiguous, Vec3 &leveled) {
-        const Vec3 accel{f.AccelX * kCountToMs2, f.AccelY * kCountToMs2, f.AccelZ * kCountToMs2};
+        if (virtualInput && virtualScale == VirtualScale::Unknown) {
+            const float norm = vecLength({float(f.AccelX), float(f.AccelY), float(f.AccelZ)});
+            // Legacy Go S target reports centi-g; newer InputPlumber converts to Deck counts.
+            // Do not infer a layout from zero or an implausible transition.
+            if (norm >= 20.f && norm <= 400.f) virtualScale = VirtualScale::Legacy;
+            else if (norm >= 4000.f) virtualScale = VirtualScale::Deck;
+            else return false;
+            std::cout << "Go S virtual IMU scale: " << (virtualScale == VirtualScale::Legacy ? "legacy centi-g" : "Deck counts") << std::endl;
+        }
+        Vec3 accel{f.AccelX * kCountToMs2, f.AccelY * kCountToMs2, f.AccelZ * kCountToMs2};
+        if (virtualInput && virtualScale == VirtualScale::Legacy) {
+            // Match the axis remapping of the corrected InputPlumber Go S driver.
+            constexpr float scale = 0.0980665f;
+            accel = {f.AccelX * scale, -f.AccelZ * scale, f.AccelY * scale};
+        }
         const float accelMag = vecLength(accel);
         if (gravity.initialSamples == 0 && accelMag == 0.f) return false;
 
@@ -377,8 +406,9 @@ private:
         // A few degrees unexplained by the gyro is consistent with vehicle acceleration.
         const float separation = vecLength({measured.x - prior.x, measured.y - prior.y, measured.z - prior.z});
         const float gyroRate = vecLength(gyro);
+        lastGyroRate = gyroRate;
         const bool quiet = contiguous && accelMag > 0.f && gyroRate < kQuietGyro && separation < kAlignedSeparation;
-        updateMagnitude(accelMag, quiet);
+        updateMagnitude(accelMag, quiet, dt);
 
         const float relativeError = std::fabs(accelMag - gravity.magnitude) / gravity.magnitude;
         const float magnitudeTrust = 1.f - smoothstep(0.10f, 0.45f, relativeError);
@@ -411,12 +441,14 @@ private:
         if (!d) return -1;
 
         int foundFd = -1;
+        int virtualFd = -1;
+        virtualInput = false;
         dirent *ent;
         while ((ent = readdir(d)) != nullptr) {
             if (std::strncmp(ent->d_name, "hidraw", 6) != 0) continue;
 
             std::string devPath = std::string("/dev/") + ent->d_name;
-            int tryFd = open(devPath.c_str(), O_RDWR | O_NONBLOCK);
+            int tryFd = open(devPath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (tryFd < 0) continue;
 
             hidraw_devinfo info;
@@ -426,17 +458,37 @@ private:
                 match = (uint16_t)info.vendor == vId &&
                         (uint16_t)info.product == pId &&
                         readInterfaceNumber(ent->d_name) == interfaceNumber;
+                if ((uint16_t)info.vendor == 0x28de && (uint16_t)info.product == 0x12ff && virtualFd < 0) {
+                    // Only the Go S's virtual UHID target; never steal its physical IMU.
+                    char resolved[4096];
+                    char name[128]{};
+                    const std::string path = "/sys/class/hidraw/" + std::string(ent->d_name) + "/device";
+                    if (realpath(path.c_str(), resolved) &&
+                        std::string(resolved).rfind("/sys/devices/virtual/misc/uhid/", 0) == 0 &&
+                        ioctl(tryFd, HIDIOCGRAWNAME(sizeof(name)), name) >= 0 &&
+                        std::strcmp(name, "Legion Go S Controller") == 0) {
+                        virtualFd = tryFd;
+                        continue;
+                    }
+                }
             }
 
             if (match) {
-                foundFd = tryFd;
-                break;
+                close(tryFd);
+                foundFd = open(devPath.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                if (foundFd >= 0) break;
+                continue;
             }
             close(tryFd);
         }
 
         closedir(d);
-        return foundFd;
+        if (foundFd >= 0) {
+            if (virtualFd >= 0) close(virtualFd);
+            return foundFd;
+        }
+        virtualInput = virtualFd >= 0;
+        return virtualFd;
     }
 
     bool enableGyro() {
@@ -451,6 +503,8 @@ private:
     void drainFrames(double now) {
         Vec3 sum;
         int count = 0;
+        std::array<SdHidFrame, 256> pending;
+        size_t pendingCount = 0;
         // One extra byte distinguishes oversized hidraw reports from exact matches.
         unsigned char buf[sizeof(SdHidFrame) + 1];
         for (;;) {
@@ -469,13 +523,22 @@ private:
             std::memcpy(&f, buf, sizeof(f));
             if (f.ReportVersion != 1 || f.ReportType != 0x09 || f.ReportLength != sizeof(f)) continue;
             if (isAllZero(f)) {
-                if (++zeroFrames >= kZeroFramesToReenable) {
+                if (!virtualInput && ++zeroFrames >= kZeroFramesToReenable) {
                     enableGyro();
                     zeroFrames = 0;
                 }
                 continue;
             }
             zeroFrames = 0;
+
+            if (virtualInput) {
+                if ((pendingCount == 0 && lastPacketTime >= 0.0 && f.Increment == lastIncrement) ||
+                    (pendingCount != 0 && f.Increment == pending[pendingCount - 1].Increment)) continue;
+                pending[pendingCount++] = f;
+                // Bound one iteration even if a device floods the queue.
+                if (pendingCount == pending.size()) break;
+                continue;
+            }
 
             // Like SDL, advance sensor time by the nominal report period for each
             // valid report; the packet counter is only used to skip repeats (its
@@ -498,6 +561,23 @@ private:
             sum.y += lin.y;
             sum.z += lin.z;
             ++count;
+        }
+        if (pendingCount > 0) {
+            if (lastPacketTime >= 0.0 && now - lastPacketTime > kResetGap)
+                resetFusion();
+            const float elapsed = lastPacketTime < 0.0 ? 0.f : float(now - lastPacketTime);
+            const float perFrame = elapsed / pendingCount;
+            for (size_t i = 0; i < pendingCount; ++i) {
+                const auto &f = pending[i];
+                Vec3 lin;
+                if (!processFrame(f, perFrame, lastPacketTime >= 0.0, lin)) continue;
+                sum.x += lin.x;
+                sum.y += lin.y;
+                sum.z += lin.z;
+                ++count;
+                lastIncrement = f.Increment;
+                lastPacketTime = now;
+            }
         }
         if (count > 0) lastLinAccel = scaleVec(sum, 1.f / count);
     }
@@ -529,16 +609,6 @@ static Vec3 sampleSimulatedMotion(double elapsed) {
     accel.x += pulseSegment(t, 20.1, 23.0, -1.5f);  // steady-speed left turn
 
     return accel;
-}
-
-static void markGamescopeOverlay(GLFWwindow *window) {
-    Display *x11Display = glfwGetX11Display();
-    Window x11Window = glfwGetX11Window(window);
-    if (!x11Window || !x11Display) return;
-
-    Atom overlayAtom = XInternAtom(x11Display, GamescopeOverlayProperty, False);
-    uint32_t value = 1;
-    XChangeProperty(x11Display, x11Window, overlayAtom, XA_CARDINAL, 32, PropertyNewValue, (unsigned char *)&value, 1);
 }
 
 static volatile sig_atomic_t stopRequested = 0;
@@ -593,51 +663,10 @@ static bool startInvertEffect(GamescopeReshade &reshade) {
     return true;
 }
 
-// The transparent overlay window that draws colored dots. Inverted dots are drawn by
-// gamescope's ReShade pass instead, so this is only opened when they are not in use.
-static GLFWwindow *openOverlayWindow() {
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
-    glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
-    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-    glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
-#ifdef GLFW_MOUSE_PASSTHROUGH
-    glfwWindowHint(GLFW_MOUSE_PASSTHROUGH, GLFW_TRUE);
-#endif
-
-    GLFWwindow *window = glfwCreateWindow(1280, 800, "Steam Deck Motion Cues", nullptr, nullptr);
-    if (!window) {
-        std::cerr << "glfwCreateWindow failed." << std::endl;
-        return nullptr;
-    }
-
-    markGamescopeOverlay(window);
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
-#ifdef GLFW_MOUSE_PASSTHROUGH
-    glfwSetWindowAttrib(window, GLFW_MOUSE_PASSTHROUGH, GLFW_TRUE);
-#endif
-
-    ImGui::CreateContext();
-    ImGuiIO &io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-    ImGui_ImplGlfw_InitForOpenGL(window, false);
-    ImGui_ImplOpenGL3_Init("#version 130");
-    return window;
-}
-
-static void closeOverlayWindow(GLFWwindow *window) {
-    if (!window) return;
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
-    glfwDestroyWindow(window);
-}
-
 int main(int argc, const char *argv[]) {
     const Settings settings = readSettings(argc, argv);
+    // Diagnostic only: stop the simulated pattern after a finite interval.
+    const float simulateSeconds = clampf(readFloatFlag(argc, argv, "--simulate-seconds", 0.f), 0.f, 120.f);
     const bool debug = std::getenv("MOTION_CUES_DEBUG") != nullptr;
     struct sigaction action{};
     action.sa_handler = requestStop;
@@ -651,6 +680,37 @@ int main(int argc, const char *argv[]) {
     // A terminal or /dev/null is a manual launch without the parent's pipe.
     const bool watchStdin = fstat(STDIN_FILENO, &stdinInfo) == 0 && !S_ISCHR(stdinInfo.st_mode);
 
+    // Standalone read-only diagnostic on the Go S virtual controller.
+    // Never start a compositor client or a rendering window during this check.
+    int probeSeconds = readIntFlag(argc, argv, "--probe-motion", 0);
+    if (probeSeconds > 0) {
+        const auto started = std::chrono::steady_clock::now();
+        HidMotionDriver probe;
+        auto clockSeconds = [&] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        };
+        probeSeconds = std::min(probeSeconds, 30);
+        int valid = 0;
+        double lastPrinted = -1.0;
+        auto next = started;
+        while (!stopRequested && clockSeconds() < probeSeconds) {
+            const double now = clockSeconds();
+            Vec3 lin;
+            const bool ok = probe.sample(now, lin);
+            valid += ok ? 1 : 0;
+            if (now - lastPrinted >= 0.5) {
+                std::cout << "probe valid=" << ok << " gravity=" << probe.gravityMagnitude()
+                          << " linear=(" << lin.x << "," << lin.y << "," << lin.z << ")" << std::endl;
+                lastPrinted = now;
+            }
+            next += std::chrono::milliseconds(16);
+            std::this_thread::sleep_until(next);
+        }
+        probe.shutdown();
+        std::cout << "probe valid samples=" << valid << std::endl;
+        return valid > 0 ? 0 : 1;
+    }
+
     if (!glfwInit()) {
         std::cerr << "glfwInit failed." << std::endl;
         return 1;
@@ -663,21 +723,18 @@ int main(int argc, const char *argv[]) {
         input.init(glfwGetTime());
 
     GamescopeReshade reshade;
-    bool invertActive = settings.invert && startInvertEffect(reshade);
+    bool invertActive = false;
     bool invertEnabled = false;
-    if (settings.invert && !invertActive)
-        std::cerr << "Drawing colored dots instead of inverted ones." << std::endl;
-
-    GLFWwindow *window = nullptr;
-    if (!invertActive && !(window = openOverlayWindow())) {
-        glfwTerminate();
-        return 1;
-    }
+    double retryEffectAt = 0.0;
+    MotionActivation activation(settings.idlePower, settings.autoVehicle);
+    std::cout << "Motion cue idle power=" << settings.idlePower
+              << " vehicle heuristic=" << settings.autoVehicle << std::endl;
 
     // Each uniform update makes gamescope repaint, so values are sent only when they change.
     int uniformSends = 0;
     float sentFlow[4] = {NAN, NAN, NAN, NAN};
     float sentGrid[4] = {NAN, NAN, NAN, NAN};
+    float sentColor[4] = {NAN, NAN, NAN, NAN};
     float sentScreen[2] = {NAN, NAN};
     auto sendIfChanged = [&](const char *name, const float *value, float *sent, int count, const float *tolerance) {
         bool changed = false;
@@ -689,6 +746,18 @@ int main(int argc, const char *argv[]) {
         std::copy(value, value + count, sent);
     };
     auto nextTick = std::chrono::steady_clock::now();
+    const auto pace = [&](int hz) {
+        nextTick += std::chrono::nanoseconds(1000000000LL / hz);
+        const auto current = std::chrono::steady_clock::now();
+        if (nextTick < current) nextTick = current;
+        std::this_thread::sleep_until(nextTick);
+    };
+    const auto resetUniforms = [&] {
+        std::fill_n(sentFlow, 4, NAN);
+        std::fill_n(sentGrid, 4, NAN);
+        std::fill_n(sentColor, 4, NAN);
+        std::fill_n(sentScreen, 2, NAN);
+    };
 
     float flowVelX = 0.f;
     float flowVelY = 0.f;
@@ -698,11 +767,11 @@ int main(int argc, const char *argv[]) {
     const double startTime = glfwGetTime();
     double lastTime = startTime;
     double lastLog = 0.0;
-    int lastX = 0, lastY = 0, lastW = 0, lastH = 0;
+    bool lastVehicleLikely = false;
 
     constexpr float kPi = 3.14159265358979323846f;
 
-    while (!stopRequested && !(window && glfwWindowShouldClose(window))) {
+    while (!stopRequested) {
         if (watchStdin && lifetimePipeClosed()) break;
         glfwPollEvents();
         const double now = glfwGetTime();
@@ -711,30 +780,12 @@ int main(int argc, const char *argv[]) {
 
         Vec3 lin;
         const bool ok = settings.simulateMotion || input.sample(now, lin);
-        if (settings.simulateMotion)
+        if (settings.simulateMotion && (simulateSeconds <= 0.f || now - startTime < simulateSeconds))
             lin = sampleSimulatedMotion(now - startTime);
         const float pax = ok ? lin.x : 0.f;
         const float pay = ok ? lin.y : 0.f;
         const float response = settings.response;
         const float dotAccelGain = kDotAccelGain * response;
-
-        int wx = 0, wy = 0, W = 0, H = 0;
-        GLFWmonitor *monitor = glfwGetPrimaryMonitor();
-        if (monitor) glfwGetMonitorWorkarea(monitor, &wx, &wy, &W, &H);
-        if (W <= 0 || H <= 0) {
-            glfwWaitEventsTimeout(0.016);
-            continue;
-        }
-        if (window && (lastW == 0 || wx != lastX || wy != lastY)) {
-            glfwSetWindowPos(window, wx, wy);
-            lastX = wx;
-            lastY = wy;
-        }
-        if (window && (W != lastW || H != lastH)) {
-            glfwSetWindowSize(window, W, H);
-            lastW = W;
-            lastH = H;
-        }
 
         const float frameDt = clampf(dt, 0.f, 0.250f);
         const int steps = std::max(1, (int)std::ceil(frameDt / (1.f / 60.f)));
@@ -754,6 +805,49 @@ int main(int argc, const char *argv[]) {
         }
         traveled = std::fmod(traveled, 2.0 * kWaveLengthPx);
 
+        const bool draw = activation.update(frameDt, ok, std::hypot(pax, pay),
+            ok ? lin.z : 0.f, settings.simulateMotion ? 0.f : input.rotationRate(),
+            std::hypot(flowVelX, flowVelY));
+        if (activation.vehicleLikely() != lastVehicleLikely) {
+            lastVehicleLikely = activation.vehicleLikely();
+            std::cout << "Vehicle-like motion " << (lastVehicleLikely ? "detected" : "ended") << std::endl;
+        }
+
+        if (!draw) {
+            if (invertActive) {
+                reshade.stop();
+                invertActive = invertEnabled = false;
+                resetUniforms();
+                std::cout << "Motion shader disabled (idle/no vehicle motion/no sensor)." << std::endl;
+            }
+            // Continue reading the IMU, but do not load a shader or send uniforms.
+            pace(30);
+            continue;
+        }
+
+        if (!invertActive) {
+            if (now < retryEffectAt) { pace(30); continue; }
+            invertActive = startInvertEffect(reshade);
+            if (!invertActive) {
+                reshade.stop();
+                retryEffectAt = now + 2.0;
+                if (!settings.idlePower && !settings.autoVehicle) {
+                    std::cerr << "Cannot start motion shader; leaving other overlays alone." << std::endl;
+                    glfwTerminate();
+                    return 1;
+                }
+                pace(30);
+                continue;
+            }
+            resetUniforms();
+            std::cout << "Motion shader waking." << std::endl;
+        }
+
+        int wx = 0, wy = 0, W = 0, H = 0;
+        GLFWmonitor *monitor = glfwGetPrimaryMonitor();
+        if (monitor) glfwGetMonitorWorkarea(monitor, &wx, &wy, &W, &H);
+        if (W <= 0 || H <= 0) { pace(30); continue; }
+
         if (debug && (now - lastLog) > 0.2) {
             lastLog = now;
             std::cerr << "[motion-cues] lin=(" << pax << "," << pay << "," << (ok ? lin.z : 0.f)
@@ -763,36 +857,19 @@ int main(int argc, const char *argv[]) {
                       << (settings.simulateMotion ? " [simulated]" : ok ? "" : " [no device/stale]") << std::endl;
         }
 
-        const float cx = W * 0.5f;
-        const float cy = H * 0.5f;
         const float shortest = (float)std::min(W, H);
         const float spacing = clampf(shortest / ((float)settings.dotAmount + 1.0f), 28.0f, 220.0f);
         const float baseRadius = clampf(spacing * 0.08f, 2.0f, 10.0f);
         const float radius = baseRadius * 1.25f * settings.dotSize;
-        const int alpha = (int)clampf(settings.opacity * 255.0f, 0.0f, 255.0f);
-        const int red = (int)clampf(settings.colorR * 255.0f, 0.0f, 255.0f);
-        const int green = (int)clampf(settings.colorG * 255.0f, 0.0f, 255.0f);
-        const int blue = (int)clampf(settings.colorB * 255.0f, 0.0f, 255.0f);
-
-        constexpr float eyeWFrac = 0.75f;
-        constexpr float eyeHFrac = 0.55f;
-        constexpr float feather = 1.5f;
-        const float eyeHalfW = eyeWFrac * W * 0.5f;
-        const float eyeHalfH = eyeHFrac * H * 0.5f;
-
         // Two cells repeat both the grid position and its checkerboard phase.
         flowOffX = std::fmod(flowOffX, 2.0 * spacing);
         flowOffY = std::fmod(flowOffY, 2.0 * spacing);
         const float wavePhase = 0.5f + 0.5f * std::sin(kPi * traveled / kWaveLengthPx);
-        const long wrapsX = (long)std::floor(flowOffX / spacing);
-        const long wrapsY = (long)std::floor(flowOffY / spacing);
-        const float offX = (float)(flowOffX - wrapsX * spacing);
-        const float offY = (float)(flowOffY - wrapsY * spacing);
-
         if (invertActive) {
             // The effect draws the same field over the game frame, inverting what is under it.
-            const float flow[4] = {(float)flowOffX, (float)flowOffY, settings.wave ? wavePhase : 0.0f, 1.0f};
-            const float grid[4] = {spacing, radius, 1.0f, settings.wave ? 1.0f : 0.0f};
+            const float flow[4] = {(float)flowOffX, (float)flowOffY, settings.wave ? wavePhase : 0.0f, ok ? 1.0f : 0.0f};
+            const float grid[4] = {spacing, radius, settings.invert ? 1.0f : settings.opacity, settings.wave ? 1.0f : 0.0f};
+            const float color[4] = {settings.colorR, settings.colorG, settings.colorB, settings.invert ? 1.f : 0.f};
             const float screen[2] = {(float)W, (float)H};
             // Movement below 0.05 px is invisible; skipping it lets gamescope stop repainting
             // for us while the dots are still.
@@ -801,80 +878,28 @@ int main(int argc, const char *argv[]) {
             static const float kScreenTolerance[2] = {0.5f, 0.5f};
             sendIfChanged("mc_flow", flow, sentFlow, 4, kFlowTolerance);
             sendIfChanged("mc_grid", grid, sentGrid, 4, kGridTolerance);
+            sendIfChanged("mc_color", color, sentColor, 4, kGridTolerance);
             sendIfChanged("mc_screen", screen, sentScreen, 2, kScreenTolerance);
             if (!invertEnabled) {
-                // Enable only once the uniforms hold real values. mc_color keeps the
-                // shader's default, which selects inversion.
+                // Enable only once all the uniforms have real values.
                 reshade.enable();
                 invertEnabled = true;
             }
             if (!reshade.pump()) {
-                std::cerr << "Lost the connection to gamescope; drawing colored dots instead." << std::endl;
+                std::cerr << "Lost the connection to gamescope; leaving other overlays alone." << std::endl;
                 reshade.stop();
-                invertActive = false;
-                if (!(window = openOverlayWindow())) break;
-                lastW = 0;
+                break;
             }
         }
 
-        if (invertActive) {
-            // No window to pace the loop with vsync: tick at the display's refresh rate.
-            const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
-            const int hz = std::max(30, std::min(120, mode && mode->refreshRate > 0 ? mode->refreshRate : 60));
-            const auto period = std::chrono::nanoseconds(1000000000LL / hz);
-            nextTick += period;
-            const auto current = std::chrono::steady_clock::now();
-            if (nextTick < current) nextTick = current;
-            std::this_thread::sleep_until(nextTick);
-            continue;
-        }
-
-        ImGui_ImplGlfw_NewFrame();
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui::NewFrame();
-        ImDrawList *draw = ImGui::GetForegroundDrawList();
-
-        for (float gx = -spacing; gx <= W + spacing; gx += spacing) {
-            const long absCol = (long)std::lround(gx / spacing) - wrapsX;
-            for (float gy = -spacing; gy <= H + spacing; gy += spacing) {
-                const long absRow = (long)std::lround(gy / spacing) - wrapsY;
-                const float px = gx + offX;
-                const float py = gy + offY;
-
-                const float u = (px - cx) / eyeHalfW;
-                const float w = (py - cy) / eyeHalfH;
-                const float s = u * u + std::fabs(w) - 1.f;
-                const float mask = smoothstep(0.f, feather, s);
-                if (mask <= 0.001f) continue;
-
-                const int maskedAlpha = (int)(alpha * mask);
-                if (maskedAlpha <= 0) continue;
-
-                float scale = 1.0f;
-                if (settings.wave) {
-                    const bool alternatePhase = ((absCol + absRow) & 1L) != 0;
-                    const float t = alternatePhase ? 1.0f - wavePhase : wavePhase;
-                    const float eased = smoothstep(0.0f, 1.0f, t);
-                    scale = kWaveScaleMin + (kWaveScaleMax - kWaveScaleMin) * eased;
-                }
-
-                draw->AddCircleFilled({px, py}, radius * mask * scale, IM_COL32(red, green, blue, maskedAlpha), 16);
-            }
-        }
-
-        ImGui::Render();
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window);
+        const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+        const int hz = std::max(30, std::min(60, mode && mode->refreshRate > 0 ? mode->refreshRate : 60));
+        pace(hz);
     }
 
     reshade.stop();
     if (!settings.simulateMotion)
         input.shutdown();
-    closeOverlayWindow(window);
     glfwTerminate();
     return 0;
 }

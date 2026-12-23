@@ -28,6 +28,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "response": 1.5,
     "waveMotion": False,
     "simulateMotion": False,
+    "idlePower": False,
+    "autoVehicle": False,
     "dotStyle": "inverted",
 }
 
@@ -130,7 +132,7 @@ def sanitize_settings(settings: Any) -> dict[str, Any]:
     if not isinstance(settings, dict):
         settings = {}
     sanitized = DEFAULT_SETTINGS.copy()
-    for key in ("enabled", "waveMotion", "simulateMotion"):
+    for key in ("enabled", "waveMotion", "simulateMotion", "idlePower", "autoVehicle"):
         if isinstance(settings.get(key), bool):
             sanitized[key] = settings[key]
     sanitized["dotColor"] = normalize_color(settings.get("dotColor"))
@@ -181,6 +183,8 @@ def _renderer_args(settings: dict[str, Any]) -> list[str]:
         "--color-b", f"{blue:.4f}",
         "--wave", "1" if settings["waveMotion"] else "0",
         "--simulate-motion", "1" if settings["simulateMotion"] else "0",
+        "--idle-power", "1" if settings["idlePower"] else "0",
+        "--auto-vehicle", "1" if settings["autoVehicle"] else "0",
         "--invert", "1" if settings["dotStyle"] == "inverted" else "0",
     ]
 
@@ -286,11 +290,9 @@ class Plugin:
             except Exception as exc:
                 decky.logger.error("Could not drain renderer output: %s", exc)
         self._drain_task = None
-        args = self._active_args or []
         self._proc = None
         self._active_args = None
-        if "--invert" in args and args[args.index("--invert") + 1] == "1":
-            await _clear_stale_reshade_effect(_renderer_env(pwd.getpwuid(os.getuid())))
+        await _clear_stale_reshade_effect(_renderer_env(pwd.getpwuid(os.getuid())))
 
     async def _stop(self) -> None:
         proc = self._proc

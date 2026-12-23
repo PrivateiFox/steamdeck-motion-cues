@@ -11,6 +11,8 @@ export interface MotionCueSettings {
     response: number
     waveMotion: boolean
     simulateMotion: boolean
+    idlePower: boolean
+    autoVehicle: boolean
     dotStyle: DotStyle
 }
 
@@ -23,6 +25,8 @@ export const defaultSettings: MotionCueSettings = {
     response: 1.5,
     waveMotion: false,
     simulateMotion: false,
+    idlePower: false,
+    autoVehicle: false,
     dotStyle: "inverted",
 }
 
