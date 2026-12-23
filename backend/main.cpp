@@ -203,7 +203,8 @@ public:
     bool sample(double now, Vec3 &linAccel) {
         if (fd < 0 && (now < retryAt || !init(now))) return false;
         drainFrames(now);
-        if (fd < 0 || lastPacketTime < 0.0 || now - lastPacketTime > 0.100)
+        if (fd < 0 || lastPacketTime < 0.0 || now - lastPacketTime > 0.100 ||
+            (virtualInput && gravity.initialSamples < 16))
             return false;
         linAccel = lastLinAccel;
         return true;
@@ -211,6 +212,7 @@ public:
 
     float gravityMagnitude() const { return gravity.magnitude; }
     float rotationRate() const { return lastGyroRate; }
+    bool legacyGoS() const { return virtualInput && virtualScale == VirtualScale::Legacy; }
 
 private:
     static constexpr float kCountsPerG = 16384.0f;
@@ -248,6 +250,7 @@ private:
     double quietDuration = 0.0;
     float lastGyroRate = 0.f;
     GyroBias legacyBias;
+    GravityStartup gravityStartup;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -269,6 +272,7 @@ private:
         quietDuration = 0.0;
         lastGyroRate = 0.f;
         legacyBias = {};
+        gravityStartup = {};
     }
 
     void scheduleRetry(double now) {
@@ -389,6 +393,15 @@ private:
         if (gravity.initialSamples == 0 && accelMag == 0.f) return false;
 
         const Vec3 gyro = gyroFromFrame(f, accel, dt);
+        if (virtualInput && gravity.initialSamples < 16) {
+            lastGyroRate=vecLength(gyro);
+            if (!gravityStartup.update(accel,lastGyroRate,dt,gravity.direction,gravity.magnitude))
+                return false;
+            gravity.initialSamples=16;
+            leveled={};
+            std::cout << "Go S gravity initialized from stable samples." << std::endl;
+            return true;
+        }
         const Vec3 predicted = rotateGravityByGyro(gravity.direction, gyro, dt);
         const Vec3 measured = accelMag > 0.f ? scaleVec(accel, 1.f / accelMag) : predicted;
         const Vec3 prior = gravity.initialSamples == 0 ? measured : predicted;
@@ -560,13 +573,14 @@ private:
             for (size_t i = 0; i < pendingCount; ++i) {
                 const auto &f = pending[i];
                 Vec3 lin;
-                if (!processFrame(f, perFrame, lastPacketTime >= 0.0, lin)) continue;
+                const bool valid = processFrame(f, perFrame, lastPacketTime >= 0.0, lin);
+                lastIncrement = f.Increment;
+                lastPacketTime = now;
+                if (!valid) continue;
                 sum.x += lin.x;
                 sum.y += lin.y;
                 sum.z += lin.z;
                 ++count;
-                lastIncrement = f.Increment;
-                lastPacketTime = now;
             }
         }
         if (count > 0) lastLinAccel = scaleVec(sum, 1.f / count);
@@ -717,6 +731,7 @@ int main(int argc, const char *argv[]) {
     bool invertEnabled = false;
     double retryEffectAt = 0.0;
     MotionActivation activation(settings.idlePower, settings.autoVehicle);
+    LegacyHorizontalFilter legacyHorizontal;
     std::cout << "Motion cue idle power=" << settings.idlePower
               << " vehicle heuristic=" << settings.autoVehicle << std::endl;
 
@@ -772,7 +787,9 @@ int main(int argc, const char *argv[]) {
         const bool ok = settings.simulateMotion || input.sample(now, lin);
         if (settings.simulateMotion && (simulateSeconds <= 0.f || now - startTime < simulateSeconds))
             lin = sampleSimulatedMotion(now - startTime);
-        const Vec3 filtered = ok ? filterHorizontal(lin) : Vec3{};
+        if (!ok) legacyHorizontal.reset();
+        const Vec3 filtered = !ok ? Vec3{} :
+            input.legacyGoS() && !settings.simulateMotion ? legacyHorizontal.update(lin,dt) : filterHorizontal(lin);
         const float pax = filtered.x;
         const float pay = filtered.y;
         const float response = settings.response;
@@ -807,6 +824,10 @@ int main(int argc, const char *argv[]) {
         }
 
         if (!draw) {
+            // Invisible motion must not accumulate into a jump or drift when
+            // the shader wakes. Start each visible period from a neutral field.
+            flowVelX = flowVelY = 0.f;
+            flowOffX = flowOffY = traveled = 0.0;
             if (invertActive) {
                 reshade.stop();
                 invertActive = invertEnabled = false;

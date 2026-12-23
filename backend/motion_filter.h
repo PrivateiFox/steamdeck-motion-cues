@@ -49,14 +49,63 @@ private:
     float quiet_=0.f;
 };
 
+// Initial gravity must not be captured while the user is tilting or moving
+// the device. An idle shader wake can stall the compositor client long enough
+// to reset fusion, so this guard applies on both startup and reconnection.
+class GravityStartup {
+public:
+    bool update(Vec3 acceleration, float rotationRate, float dt,
+                Vec3 &direction, float &magnitude) {
+        const float mag=motionNorm(acceleration);
+        if (mag<8.7f || mag>10.9f || rotationRate>.06f || dt<=0.f || dt>.05f) {
+            resetWindow();
+            return false;
+        }
+        const Vec3 normalized{acceleration.x/mag,acceleration.y/mag,acceleration.z/mag};
+        if (duration_==0.f || motionNorm(motionSub(normalized,anchor_))>.035f ||
+            std::fabs(mag-anchorMagnitude_)>.20f) {
+            resetWindow();
+            anchor_=normalized;
+            anchorMagnitude_=mag;
+        }
+        sum_.x+=acceleration.x*dt; sum_.y+=acceleration.y*dt; sum_.z+=acceleration.z*dt;
+        duration_+=dt;
+        if (duration_<.35f) return false;
+        const Vec3 mean{sum_.x/duration_,sum_.y/duration_,sum_.z/duration_};
+        magnitude=motionNorm(mean);
+        direction={mean.x/magnitude,mean.y/magnitude,mean.z/magnitude};
+        return true;
+    }
+private:
+    void resetWindow() {duration_=0.f;sum_={};}
+    Vec3 anchor_{},sum_{};
+    float anchorMagnitude_=0.f,duration_=0.f;
+};
+
 // Very small horizontal residuals are below the useful visual-motion threshold.
 // Taper smoothly rather than clipping signs or changing the direction.
-inline Vec3 filterHorizontal(Vec3 acceleration) {
+inline Vec3 filterHorizontal(Vec3 acceleration, float low=.06f, float high=.16f) {
     const float magnitude=std::hypot(acceleration.x,acceleration.y);
-    const float t=std::clamp((magnitude-.06f)/(.16f-.06f),0.f,1.f);
+    const float t=std::clamp((magnitude-low)/(high-low),0.f,1.f);
     const float gain=t*t*(3.f-2.f*t);
     return {acceleration.x*gain,acceleration.y*gain,acceleration.z};
 }
+// The legacy Go S controller exposes 0.01g acceleration increments.
+// Averaging across ~120 ms suppresses the alternating quantization steps;
+// the gradual deadband below two counts avoids visibly integrating them.
+class LegacyHorizontalFilter {
+public:
+    Vec3 update(Vec3 lin, float dt) {
+        const float gain=-std::expm1(-std::clamp(dt,0.f,.25f)/.12f);
+        state_.x+=gain*(lin.x-state_.x);
+        state_.y+=gain*(lin.y-state_.y);
+        state_.z=lin.z;
+        return filterHorizontal(state_,.18f,.30f);
+    }
+    void reset(){state_={};}
+private:
+    Vec3 state_{};
+};
 inline float motionDrag(float horizontal) {
     const float t=std::clamp(horizontal/.08f,0.f,1.f);
     return 3.5f - 2.5f*t;

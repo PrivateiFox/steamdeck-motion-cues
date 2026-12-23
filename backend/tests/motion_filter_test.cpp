@@ -22,5 +22,27 @@ int main() {
     assert(real.x==.5f && real.y==.4f);
     assert(std::exp(-motionDrag(0)*1.5f)<.006f);
     assert(motionDrag(.5f)==1.f);
+    GravityStartup startup;
+    Vec3 direction{}; float magnitude=0.f;
+    for(int i=0;i<200;i++) assert(!startup.update({0,-7.f,7.f},.3f,.004f,direction,magnitude));
+    for(int i=0;i<80;i++) assert(!startup.update({0,-.2f,9.8f},.005f,.004f,direction,magnitude));
+    bool ready=false;
+    for(int i=0;i<20;i++) ready=startup.update({0,-.2f,9.8f},.005f,.004f,direction,magnitude)||ready;
+    assert(ready && direction.z>.99f && magnitude>9.7f && magnitude<9.9f);
+    GravityStartup interrupted;
+    for(int i=0;i<75;i++) assert(!interrupted.update({0,-9.8f,0},0,.004f,direction,magnitude));
+    assert(!interrupted.update({0,-7.f,7.f},0,.004f,direction,magnitude));
+    for(int i=0;i<75;i++) assert(!interrupted.update({0,-7.f,7.f},0,.004f,direction,magnitude));
+    LegacyHorizontalFilter coarse;
+    // Alternate one- and two-count steps as seen while the Go S is held upright.
+    for(int i=0;i<500;i++) {
+        auto result=coarse.update({.015f,i%2 ? -.1f : -.196f,0.f},.016f);
+        assert(result.x==0 && result.y==0);
+    }
+    Vec3 coarseMotion{};
+    for(int i=0;i<20;i++) coarseMotion=coarse.update({.8f,0.f,0.0f},.016f);
+    assert(coarseMotion.x>.65f);
+    for(int i=0;i<120;i++) coarseMotion=coarse.update({0.f,-.12f,0.f},.016f);
+    assert(coarseMotion.x==0 && coarseMotion.y==0);
     std::cout << "Motion filter tests passed\n";
 }
