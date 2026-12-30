@@ -13,14 +13,15 @@ import {
 import {definePlugin} from "@decky/api"
 import {FC, useEffect, useState, useSyncExternalStore} from "react"
 import {FaBraille, FaCog} from "react-icons/fa"
-import {backend, DotStyle, hexToHsl, hslaToHex} from "./motionCues"
+import {backend, RenderHz, hexToHsl, hslaToHex} from "./motionCues"
 import {getSnapshot, saveSettings, startMotionCues, subscribe, updateSlider} from "./motionCueStore"
 
 const colorPresets = ["#ffffff", "#00d9ff", "#73ff6b", "#ffcf4a", "#ff4f81"]
 
-const dotStyleOptions: {data: DotStyle; label: string}[] = [
-    {data: "inverted", label: "Inverted"},
-    {data: "transparent", label: "Transparent"},
+const renderRateOptions: {data: RenderHz; label: string}[] = [
+    {data: 15, label: "Power saver (15 FPS)"},
+    {data: 30, label: "Balanced (30 FPS)"},
+    {data: 60, label: "Smooth (60 FPS)"},
 ]
 
 const GEAR_KEY = "__gear__"
@@ -92,7 +93,6 @@ const Content: FC = () => {
     })
 
     const isCustomColor = !colorPresets.includes(settings.dotColor.toLowerCase())
-    const inverted = settings.dotStyle === "inverted"
 
     return (
         <PanelSection title="Motion Cue Dots">
@@ -139,7 +139,7 @@ const Content: FC = () => {
                 <ToggleField
                     checked={settings.idlePower}
                     label="Idle Power Saving"
-                    description="Fully disable the game shader after the motion and dots settle. Wake on movement."
+                    description="Remove the native overlay after motion and dots settle. Wake on movement."
                     onChange={(checked) => saveSettings({idlePower: checked})}
                 />
             </PanelSectionRow>
@@ -163,19 +163,14 @@ const Content: FC = () => {
 
             <PanelSectionRow>
                 <DropdownItem
-                    label="Dot Style"
-                    description={
-                        inverted
-                            ? "Dots invert the game's colors underneath them, so they stay visible on light and dark scenes"
-                            : "Dots are drawn in the chosen color and transparency"
-                    }
-                    rgOptions={dotStyleOptions}
-                    selectedOption={settings.dotStyle}
-                    onChange={(option) => saveSettings({dotStyle: option.data as DotStyle})}
+                    label="Overlay Frame Rate"
+                    description="Cap dot updates independently of the game. Slow motion uses fewer updates."
+                    rgOptions={renderRateOptions}
+                    selectedOption={settings.renderHz}
+                    onChange={(option) => saveSettings({renderHz: option.data as RenderHz})}
                 />
             </PanelSectionRow>
 
-            {!inverted && (
             <PanelSectionRow>
                 <div style={{display: "flex", flexDirection: "column", gap: "6px", width: "100%"}}>
                     <div style={{fontSize: "0.9em"}}>Dot Color</div>
@@ -228,7 +223,6 @@ const Content: FC = () => {
                     </Focusable>
                 </div>
             </PanelSectionRow>
-            )}
 
             <PanelSectionRow>
                 <SliderField
@@ -255,8 +249,7 @@ const Content: FC = () => {
                 />
             </PanelSectionRow>
 
-            {!inverted && (
-                <PanelSectionRow>
+            <PanelSectionRow>
                     <SliderField
                         label="Transparency"
                         value={settings.transparency}
@@ -266,8 +259,7 @@ const Content: FC = () => {
                         showValue
                         onChange={(value) => updateSlider({transparency: value})}
                     />
-                </PanelSectionRow>
-            )}
+            </PanelSectionRow>
 
             <PanelSectionRow>
                 <SliderField

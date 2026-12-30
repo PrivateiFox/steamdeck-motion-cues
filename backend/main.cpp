@@ -1,4 +1,4 @@
-#include "gamescope_reshade.h"
+#include "native_overlay.h"
 #include "motion_activation.h"
 #include "motion_filter.h"
 
@@ -83,7 +83,7 @@ struct Settings {
     bool simulateMotion = false;
     bool idlePower = false;
     bool autoVehicle = false;
-    bool invert = false;  // invert the game pixels under each dot via gamescope ReShade
+    int renderHz = 30;
 };
 
 // Pixels of dot-field travel per half-cycle of wave motion.
@@ -167,7 +167,8 @@ static Settings readSettings(int argc, const char *argv[]) {
     settings.colorB = clampf(readFloatFlag(argc, argv, "--color-b", settings.colorB), 0.0f, 1.0f);
     settings.wave = readIntFlag(argc, argv, "--wave", settings.wave ? 1 : 0) != 0;
     settings.simulateMotion = readIntFlag(argc, argv, "--simulate-motion", settings.simulateMotion ? 1 : 0) != 0;
-    settings.invert = readIntFlag(argc, argv, "--invert", settings.invert ? 1 : 0) != 0;
+    const int hz = readIntFlag(argc, argv, "--render-hz", 30);
+    settings.renderHz = hz == 15 || hz == 60 ? hz : 30;
     settings.idlePower = readIntFlag(argc, argv, "--idle-power", settings.idlePower ? 1 : 0) != 0;
     settings.autoVehicle = readIntFlag(argc, argv, "--auto-vehicle", settings.autoVehicle ? 1 : 0) != 0;
     return settings;
@@ -630,43 +631,6 @@ static bool lifetimePipeClosed() {
     return read(STDIN_FILENO, buf, sizeof(buf)) == 0;
 }
 
-static std::string invertEffectPath() {
-    if (const char *path = std::getenv("MOTION_CUES_RESHADE_EFFECT"); path && *path) return path;
-    // The effect ships in the plugin directory: <plugin>/bin/SteamDeckMotionCues and
-    // <plugin>/reshade/MotionCues.fx.
-    char exe[4096];
-    const ssize_t length = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (length <= 0) return {};
-    std::string plugin(exe, (size_t)length);
-    for (int i = 0; i < 2; ++i) {
-        const size_t slash = plugin.rfind('/');
-        if (slash == std::string::npos) return {};
-        plugin.resize(slash);
-    }
-    return reshadePathFor(plugin + "/reshade/MotionCues.fx");
-}
-
-static bool startInvertEffect(GamescopeReshade &reshade) {
-    const std::string path = invertEffectPath();
-    if (path.empty()) {
-        std::cerr << "Could not locate the inverted-dots effect." << std::endl;
-        return false;
-    }
-    // gamescope runs one effect at a time. Leave another client's effect alone; a
-    // leftover MotionCues effect from a renderer that was killed is ours to replace.
-    const std::string current = currentReshadeEffect();
-    const std::string suffix = "MotionCues.fx";
-    const bool ours = current.size() >= suffix.size() &&
-                      current.compare(current.size() - suffix.size(), suffix.size(), suffix) == 0;
-    if (!current.empty() && !ours) {
-        std::cerr << "Another ReShade effect is active (" << current << ")." << std::endl;
-        return false;
-    }
-    if (!reshade.start(path)) return false;
-    std::cout << "Loading ReShade effect " << path << std::endl;
-    return true;
-}
-
 int main(int argc, const char *argv[]) {
     const Settings settings = readSettings(argc, argv);
     // Diagnostic only: stop the simulated pattern after a finite interval.
@@ -678,7 +642,7 @@ int main(int argc, const char *argv[]) {
     sigaction(SIGTERM, &action, nullptr);
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGHUP, &action, nullptr);
-    // Output goes to the plugin's pipe; losing it must not skip the ReShade cleanup.
+    // Output goes to the plugin's pipe; losing it must not skip overlay cleanup.
     signal(SIGPIPE, SIG_IGN);
     struct stat stdinInfo{};
     // A terminal or /dev/null is a manual launch without the parent's pipe.
@@ -715,6 +679,7 @@ int main(int argc, const char *argv[]) {
         return valid > 0 ? 0 : 1;
     }
 
+    glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
     if (!glfwInit()) {
         std::cerr << "glfwInit failed." << std::endl;
         return 1;
@@ -726,42 +691,21 @@ int main(int argc, const char *argv[]) {
     else
         input.init(glfwGetTime());
 
-    GamescopeReshade reshade;
-    bool invertActive = false;
-    bool invertEnabled = false;
-    double retryEffectAt = 0.0;
+    NativeOverlay overlay;
+    NativeFrameGate frameGate(settings.renderHz);
+    double retryOverlayAt = 0.0;
     MotionActivation activation(settings.idlePower, settings.autoVehicle);
     LegacyHorizontalFilter legacyHorizontal;
-    std::cout << "Motion cue idle power=" << settings.idlePower
+    std::cout << "Native overlay max Hz=" << settings.renderHz
+              << " idle power=" << settings.idlePower
               << " vehicle heuristic=" << settings.autoVehicle << std::endl;
 
-    // Each uniform update makes gamescope repaint, so values are sent only when they change.
-    int uniformSends = 0;
-    float sentFlow[4] = {NAN, NAN, NAN, NAN};
-    float sentGrid[4] = {NAN, NAN, NAN, NAN};
-    float sentColor[4] = {NAN, NAN, NAN, NAN};
-    float sentScreen[2] = {NAN, NAN};
-    auto sendIfChanged = [&](const char *name, const float *value, float *sent, int count, const float *tolerance) {
-        bool changed = false;
-        for (int i = 0; i < count; ++i)
-            changed |= !(std::fabs(value[i] - sent[i]) < tolerance[i]);
-        if (!changed) return;
-        ++uniformSends;
-        reshade.setFloats(name, value, (size_t)count);
-        std::copy(value, value + count, sent);
-    };
     auto nextTick = std::chrono::steady_clock::now();
     const auto pace = [&](int hz) {
         nextTick += std::chrono::nanoseconds(1000000000LL / hz);
         const auto current = std::chrono::steady_clock::now();
         if (nextTick < current) nextTick = current;
         std::this_thread::sleep_until(nextTick);
-    };
-    const auto resetUniforms = [&] {
-        std::fill_n(sentFlow, 4, NAN);
-        std::fill_n(sentGrid, 4, NAN);
-        std::fill_n(sentColor, 4, NAN);
-        std::fill_n(sentScreen, 2, NAN);
     };
 
     float flowVelX = 0.f;
@@ -772,6 +716,9 @@ int main(int argc, const char *argv[]) {
     const double startTime = glfwGetTime();
     double lastTime = startTime;
     double lastLog = 0.0;
+    double nextGeometryCheck = 0.0;
+    int wx = 0, wy = 0, W = 0, H = 0;
+    unsigned rendered = 0;
     bool lastVehicleLikely = false;
 
     constexpr float kPi = 3.14159265358979323846f;
@@ -824,94 +771,86 @@ int main(int argc, const char *argv[]) {
         }
 
         if (!draw) {
-            // Invisible motion must not accumulate into a jump or drift when
-            // the shader wakes. Start each visible period from a neutral field.
+            // Reset motion and destroy the surface, restoring Gamescope's idle path.
             flowVelX = flowVelY = 0.f;
             flowOffX = flowOffY = traveled = 0.0;
-            if (invertActive) {
-                reshade.stop();
-                invertActive = invertEnabled = false;
-                resetUniforms();
-                std::cout << "Motion shader disabled (idle/no vehicle motion/no sensor)." << std::endl;
+            if (overlay.active()) {
+                overlay.close();
+                std::cout << "Native overlay disabled (idle/no vehicle motion/no sensor)." << std::endl;
             }
-            // Continue reading the IMU, but do not load a shader or send uniforms.
+            frameGate.reset();
+            nextGeometryCheck = 0.0;
             pace(30);
             continue;
         }
 
-        if (!invertActive) {
-            if (now < retryEffectAt) { pace(30); continue; }
-            invertActive = startInvertEffect(reshade);
-            if (!invertActive) {
-                reshade.stop();
-                retryEffectAt = now + 2.0;
+        // X11 monitor/work-area queries can be round trips. Poll once per second,
+        // not every sensor tick. Recheck immediately on wake.
+        if (now >= nextGeometryCheck) {
+            GLFWmonitor *monitor = glfwGetPrimaryMonitor();
+            if (monitor) {
+                glfwGetMonitorPos(monitor, &wx, &wy);
+                if (const GLFWvidmode *mode = glfwGetVideoMode(monitor)) {
+                    W = mode->width;
+                    H = mode->height;
+                }
+            } else W = H = 0;
+            nextGeometryCheck = now + 1.0;
+        }
+        if (W <= 0 || H <= 0) {
+            if (overlay.active()) overlay.close();
+            frameGate.reset();
+            pace(30);
+            continue;
+        }
+        if (!overlay.active()) {
+            if (now < retryOverlayAt) { pace(30); continue; }
+            if (!overlay.open(wx, wy, W, H)) {
+                retryOverlayAt = now + 2.0;
                 if (!settings.idlePower && !settings.autoVehicle) {
-                    std::cerr << "Cannot start motion shader; leaving other overlays alone." << std::endl;
+                    std::cerr << "Could not create transparent Gamescope overlay." << std::endl;
+                    input.shutdown();
                     glfwTerminate();
                     return 1;
                 }
                 pace(30);
                 continue;
             }
-            resetUniforms();
-            std::cout << "Motion shader waking." << std::endl;
+            frameGate.reset();
+            std::cout << "Native overlay waking." << std::endl;
         }
-
-        int wx = 0, wy = 0, W = 0, H = 0;
-        GLFWmonitor *monitor = glfwGetPrimaryMonitor();
-        if (monitor) glfwGetMonitorWorkarea(monitor, &wx, &wy, &W, &H);
-        if (W <= 0 || H <= 0) { pace(30); continue; }
-
-        if (debug && (now - lastLog) > 0.2) {
-            lastLog = now;
-            std::cerr << "[motion-cues] lin=(" << pax << "," << pay << "," << (ok ? lin.z : 0.f)
-                      << ") gravity=" << input.gravityMagnitude() << " response=" << response
-                      << " flow=(" << flowVelX << "," << flowVelY << ")"
-                      << (invertActive ? " uniform sends=" + std::to_string(uniformSends) : std::string())
-                      << (settings.simulateMotion ? " [simulated]" : ok ? "" : " [no device/stale]") << std::endl;
-        }
+        if (overlay.shouldClose()) break;
+        const bool geometryChanged = overlay.resize(wx, wy, W, H);
+        if (geometryChanged) frameGate.reset();
 
         const float shortest = (float)std::min(W, H);
         const float spacing = clampf(shortest / ((float)settings.dotAmount + 1.0f), 28.0f, 220.0f);
         const float baseRadius = clampf(spacing * 0.08f, 2.0f, 10.0f);
         const float radius = baseRadius * 1.25f * settings.dotSize;
-        // Two cells repeat both the grid position and its checkerboard phase.
         flowOffX = std::fmod(flowOffX, 2.0 * spacing);
         flowOffY = std::fmod(flowOffY, 2.0 * spacing);
         const float wavePhase = 0.5f + 0.5f * std::sin(kPi * traveled / kWaveLengthPx);
-        if (invertActive) {
-            // The effect draws the same field over the game frame, inverting what is under it.
-            const float flow[4] = {(float)flowOffX, (float)flowOffY, settings.wave ? wavePhase : 0.0f, ok ? 1.0f : 0.0f};
-            const float grid[4] = {spacing, radius, settings.invert ? 1.0f : settings.opacity, settings.wave ? 1.0f : 0.0f};
-            const float color[4] = {settings.colorR, settings.colorG, settings.colorB, settings.invert ? 1.f : 0.f};
-            const float screen[2] = {(float)W, (float)H};
-            // Movement below 0.05 px is invisible; skipping it lets gamescope stop repainting
-            // for us while the dots are still.
-            static const float kFlowTolerance[4] = {0.05f, 0.05f, 0.002f, 0.5f};
-            static const float kGridTolerance[4] = {1e-3f, 1e-3f, 1e-3f, 0.5f};
-            static const float kScreenTolerance[2] = {0.5f, 0.5f};
-            sendIfChanged("mc_flow", flow, sentFlow, 4, kFlowTolerance);
-            sendIfChanged("mc_grid", grid, sentGrid, 4, kGridTolerance);
-            sendIfChanged("mc_color", color, sentColor, 4, kGridTolerance);
-            sendIfChanged("mc_screen", screen, sentScreen, 2, kScreenTolerance);
-            if (!invertEnabled) {
-                // Enable only once all the uniforms have real values.
-                reshade.enable();
-                invertEnabled = true;
-            }
-            if (!reshade.pump()) {
-                std::cerr << "Lost the connection to gamescope; leaving other overlays alone." << std::endl;
-                reshade.stop();
-                break;
+        if (frameGate.shouldRender(now, flowOffX, flowOffY, spacing,
+                                   settings.wave ? wavePhase : 0.f,
+                                   std::hypot(flowVelX, flowVelY))) {
+            if (overlay.render(W, H, spacing, radius, flowOffX, flowOffY,
+                               wavePhase, settings.wave, settings.colorR,
+                               settings.colorG, settings.colorB, settings.opacity)) {
+                frameGate.presented(now, flowOffX, flowOffY, settings.wave ? wavePhase : 0.f);
+                ++rendered;
             }
         }
-
-        const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
-        const int hz = std::max(30, std::min(60, mode && mode->refreshRate > 0 ? mode->refreshRate : 60));
-        pace(hz);
+        if (debug && now - lastLog > 5.0) {
+            std::cerr << "[motion-cues] frames/s=" << rendered / (now - lastLog)
+                      << " flow=(" << flowVelX << "," << flowVelY << ")"
+                      << " gravity=" << input.gravityMagnitude() << std::endl;
+            lastLog = now;
+            rendered = 0;
+        }
+        pace(60);
     }
 
-    reshade.stop();
+    overlay.close();
     if (!settings.simulateMotion)
         input.shutdown();
     glfwTerminate();

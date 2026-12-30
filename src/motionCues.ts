@@ -1,6 +1,6 @@
 import {call} from "@decky/api"
 
-export type DotStyle = "transparent" | "inverted"
+export type RenderHz = 15 | 30 | 60
 
 export interface MotionCueSettings {
     enabled: boolean
@@ -13,7 +13,7 @@ export interface MotionCueSettings {
     simulateMotion: boolean
     idlePower: boolean
     autoVehicle: boolean
-    dotStyle: DotStyle
+    renderHz: RenderHz
 }
 
 export const defaultSettings: MotionCueSettings = {
@@ -27,7 +27,7 @@ export const defaultSettings: MotionCueSettings = {
     simulateMotion: false,
     idlePower: false,
     autoVehicle: false,
-    dotStyle: "inverted",
+    renderHz: 30,
 }
 
 // --- Color helpers (Decky's ColorPickerModal speaks hsla, the renderer wants hex) ---

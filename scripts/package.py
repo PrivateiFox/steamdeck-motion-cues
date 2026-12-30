@@ -21,7 +21,7 @@ def package():
     binary = ROOT / "bin" / "SteamDeckMotionCues"
     files = [ROOT / name for name in (
         "plugin.json", "package.json", "main.py", "LICENSE", "README.md",
-        "THIRD_PARTY_NOTICES.md", "dist/index.js", "reshade/MotionCues.fx",
+        "THIRD_PARTY_NOTICES.md", "dist/index.js",
     )]
     files.append(binary)
     for file in files:

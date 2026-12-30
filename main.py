@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import pwd
+import re
 import tempfile
 import time
 from typing import Any
@@ -15,7 +16,8 @@ import decky
 
 BINARY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "bin", "SteamDeckMotionCues")
 MAX_SETTINGS_BYTES = 64 * 1024
-DOT_STYLES = ("inverted", "transparent")
+MIN_GAMESCOPE = (3, 17, 2)
+RENDER_RATES = (15, 30, 60)
 MAX_QUICK_FAILURES = 5
 STABLE_SECONDS = 10
 
@@ -30,7 +32,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "simulateMotion": False,
     "idlePower": False,
     "autoVehicle": False,
-    "dotStyle": "inverted",
+    "renderHz": 30,
 }
 
 
@@ -136,8 +138,9 @@ def sanitize_settings(settings: Any) -> dict[str, Any]:
         if isinstance(settings.get(key), bool):
             sanitized[key] = settings[key]
     sanitized["dotColor"] = normalize_color(settings.get("dotColor"))
-    if settings.get("dotStyle") in DOT_STYLES:
-        sanitized["dotStyle"] = settings["dotStyle"]
+    rate = settings.get("renderHz")
+    if type(rate) is int and rate in RENDER_RATES:
+        sanitized["renderHz"] = rate
     sanitized["dotAmount"] = int(
         clamp_number(settings.get("dotAmount"), DEFAULT_SETTINGS["dotAmount"], 2, 24)
     )
@@ -185,7 +188,7 @@ def _renderer_args(settings: dict[str, Any]) -> list[str]:
         "--simulate-motion", "1" if settings["simulateMotion"] else "0",
         "--idle-power", "1" if settings["idlePower"] else "0",
         "--auto-vehicle", "1" if settings["autoVehicle"] else "0",
-        "--invert", "1" if settings["dotStyle"] == "inverted" else "0",
+        "--render-hz", str(settings["renderHz"]),
     ]
 
 
@@ -203,31 +206,28 @@ async def _drain_output(stdout: asyncio.StreamReader) -> None:
         decky.logger.info("[renderer] %s", line.decode(errors="replace").strip())
 
 
-RESHADE_EFFECT_NAME = "MotionCues.fx"
+def _gamescope_supports_multiple_overlays(output: str) -> bool:
+    # Query the installed package, not PATH or SteamOS channel names. Multiple
+    # external overlays first shipped in Gamescope 3.17.2.
+    match = re.fullmatch(r"gamescope\s+(?:[0-9]+:)?([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.[0-9]+)*(?:-[0-9]+(?:\.[0-9]+)*)?", output.strip())
+    return bool(match and tuple(map(int, match.groups())) >= MIN_GAMESCOPE)
 
 
-async def _clear_stale_reshade_effect(env: dict[str, str]) -> None:
-    """Remove our gamescope ReShade effect if the renderer died without removing it.
-
-    gamescope keeps the effect (and its last dot positions) when the protocol client
-    disconnects, so a killed renderer would leave frozen dots over the game.
-    """
+async def _check_gamescope() -> bool:
+    proc = None
     try:
-        query = await asyncio.create_subprocess_exec(
-            "xprop", "-root", "-notype", "GAMESCOPE_RESHADE_EFFECT",
-            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/bin/pacman", "-Q", "gamescope",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        output, _ = await asyncio.wait_for(query.communicate(), timeout=2)
-        if not output.decode(errors="replace").strip().endswith(f'{RESHADE_EFFECT_NAME}"'):
-            return
-        remove = await asyncio.create_subprocess_exec(
-            "xprop", "-root", "-remove", "GAMESCOPE_RESHADE_EFFECT",
-            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        await asyncio.wait_for(remove.wait(), timeout=2)
-        decky.logger.info("Removed the renderer's leftover ReShade effect")
-    except Exception as exc:
-        decky.logger.warning("Could not check for a leftover ReShade effect: %s", exc)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=2)
+        return proc.returncode == 0 and _gamescope_supports_multiple_overlays(out.decode(errors="replace"))
+    except (OSError, asyncio.TimeoutError):
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        return False
 
 
 class Plugin:
@@ -261,6 +261,12 @@ class Plugin:
             decky.logger.error("%s. Retrying in %ss", message, delay)
 
     async def _start(self, args: list[str]) -> None:
+        if not await _check_gamescope():
+            self._record_failure("Native motion cues require Gamescope 3.17.2 or newer; update SteamOS")
+            # Do not keep spawning checks on unsupported builds; retry with a
+            # user settings/game-state change or plugin reload.
+            self._failures = MAX_QUICK_FAILURES
+            return
         try:
             # The plugin runs as the desktop user, who already has read/write access to the
             # controller's hidraw nodes through SteamOS's uaccess ACL, so no privilege change.
@@ -292,7 +298,6 @@ class Plugin:
         self._drain_task = None
         self._proc = None
         self._active_args = None
-        await _clear_stale_reshade_effect(_renderer_env(pwd.getpwuid(os.getuid())))
 
     async def _stop(self) -> None:
         proc = self._proc
