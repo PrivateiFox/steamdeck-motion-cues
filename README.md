@@ -52,6 +52,8 @@ journalctl -u plugin_loader -f
 - **Transparency** adjusts the opacity of the dots.
 - **Motion Response** scales how strongly acceleration moves the dots.
 
+The experimental Go S tilt filter uses a brief, gated gravity correction after pitch/roll (not ordinary yaw) and applies bias/quantization filtering to both observed virtual controller scales. It is independently tuned against local handheld IMU captures. It has not been validated during real transit; native Deck filtering is unchanged.
+
 ## Build
 
 Install frontend dependencies and build the Decky bundle.

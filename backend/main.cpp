@@ -213,7 +213,7 @@ public:
 
     float gravityMagnitude() const { return gravity.magnitude; }
     float rotationRate() const { return lastGyroRate; }
-    bool legacyGoS() const { return virtualInput && virtualScale == VirtualScale::Legacy; }
+    bool virtualGoS() const { return virtualInput; }
 
 private:
     static constexpr float kCountsPerG = 16384.0f;
@@ -250,8 +250,9 @@ private:
     VirtualScale virtualScale = VirtualScale::Unknown;
     double quietDuration = 0.0;
     float lastGyroRate = 0.f;
-    GyroBias legacyBias;
+    GyroBias virtualBias;
     GravityStartup gravityStartup;
+    TiltRecovery tiltRecovery;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -272,8 +273,9 @@ private:
         virtualScale = VirtualScale::Unknown;
         quietDuration = 0.0;
         lastGyroRate = 0.f;
-        legacyBias = {};
+        virtualBias = {};
         gravityStartup = {};
+        tiltRecovery = {};
     }
 
     void scheduleRetry(double now) {
@@ -291,8 +293,12 @@ private:
     }
 
     Vec3 gyroFromFrame(const SdHidFrame &f, Vec3 accel, float dt) {
-        if (virtualInput && virtualScale == VirtualScale::Legacy)
-            return legacyBias.update(legacyGyro(f.GyroX,f.GyroY,f.GyroZ),accel,dt);
+        if (virtualInput) {
+            const Vec3 rate = virtualScale == VirtualScale::Legacy
+                ? legacyGyro(f.GyroX,f.GyroY,f.GyroZ)
+                : goSBody({f.GyroX*kGyroCountToRad,f.GyroY*kGyroCountToRad,f.GyroZ*kGyroCountToRad});
+            return virtualBias.update(rate,accel,dt);
+        }
         return {
             applyDeadzone(f.GyroX * kGyroCountToRad, kGyroDeadzoneRad),
             applyDeadzone(f.GyroY * kGyroCountToRad, kGyroDeadzoneRad),
@@ -386,9 +392,11 @@ private:
             std::cout << "Go S virtual IMU scale: " << (virtualScale == VirtualScale::Legacy ? "legacy centi-g" : "Deck counts") << std::endl;
         }
         Vec3 accel{f.AccelX * kCountToMs2, f.AccelY * kCountToMs2, f.AccelZ * kCountToMs2};
-        if (virtualInput && virtualScale == VirtualScale::Legacy) {
-            // Match the axis remapping of the corrected InputPlumber Go S driver.
-            accel = legacyAccel(f.AccelX,f.AccelY,f.AccelZ);
+        if (virtualInput) {
+            // The Go S's newer Deck-count scale still reports the same physical
+            // axes as its older centi-g format, as verified on the device.
+            accel = virtualScale == VirtualScale::Legacy
+                ? legacyAccel(f.AccelX,f.AccelY,f.AccelZ) : goSBody(accel);
         }
         const float accelMag = vecLength(accel);
         if (gravity.initialSamples == 0 && accelMag == 0.f) return false;
@@ -421,8 +429,14 @@ private:
         gravity.separatedTime = separationWeight > 0.f ? gravity.separatedTime + dt : 0.f;
         const float holdWeight = 1.f - smoothstep(kWashoutHoldStart, kWashoutHoldEnd, gravity.separatedTime);
         // Retain 3% correction for slow gyro drift, even during a sustained brake.
-        const float directionTrust = 1.f - 0.97f * quietWeight * separationWeight * holdWeight;
-        const float gain = -std::expm1(-dt / kDirectionTau) * magnitudeTrust * directionTrust;
+        float directionTrust = 1.f - 0.97f * quietWeight * separationWeight * holdWeight;
+        float directionTau = kDirectionTau;
+        if (virtualInput) {
+            const float recovery = tiltRecovery.update(prior,gyro,relativeError,separation,dt);
+            directionTrust = std::max(directionTrust,recovery);
+            directionTau = TiltRecovery::timeConstant(recovery);
+        }
+        const float gain = -std::expm1(-dt / directionTau) * magnitudeTrust * directionTrust;
         gravity.direction = withMagnitude(lerpVec(prior, measured, gain), 1.f, prior);
 
         const Vec3 g = scaleVec(gravity.direction, gravity.magnitude);
@@ -736,7 +750,7 @@ int main(int argc, const char *argv[]) {
             lin = sampleSimulatedMotion(now - startTime);
         if (!ok) legacyHorizontal.reset();
         const Vec3 filtered = !ok ? Vec3{} :
-            input.legacyGoS() && !settings.simulateMotion ? legacyHorizontal.update(lin,dt) : filterHorizontal(lin);
+            input.virtualGoS() && !settings.simulateMotion ? legacyHorizontal.update(lin,dt) : filterHorizontal(lin);
         const float pax = filtered.x;
         const float pay = filtered.y;
         const float response = settings.response;

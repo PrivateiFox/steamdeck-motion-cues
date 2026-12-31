@@ -14,6 +14,24 @@ int main() {
     auto turn=legacyGyro(1000,0,0);
     for(int i=0;i<400;i++) corrected=bias.update(turn,a,.0025f);
     assert(corrected.x>.86f);
+    // Deck-count virtual reports must still be rotated into the Deck body frame.
+    auto flat=goSBody({0.f,0.f,-9.80665f});
+    auto upright=goSBody({0.f,-9.80665f,0.f});
+    assert(flat.y>9.8f && flat.z==0.f);
+    assert(upright.z<-9.8f && upright.y==0.f);
+    TiltRecovery recover;
+    // Yaw around the gravity axis and pure translation do not trigger recovery.
+    assert(recover.update({0,0,1},{0,0,1},.01f,.1f,.01f)==0.f);
+    assert(recover.update({0,0,1},{0,0,0},.03f,.12f,.01f)==0.f);
+    float weight=recover.update({0,0,1},{1,0,0},.01f,.04f,.01f);
+    assert(weight>.99f && TiltRecovery::timeConstant(weight)<.36f);
+    // After a tilt the correction remains briefly available, then fades away.
+    weight=recover.update({0,1,0},{0,0,0},.01f,.09f,.01f);
+    assert(weight>.95f);
+    assert(recover.update({0,1,0},{0,0,0},.30f,.09f,.01f)==0.f);
+    assert(recover.update({0,1,0},{0,0,0},.01f,.7f,.01f)==0.f);
+    for (int i=0;i<160;++i) weight=recover.update({0,1,0},{0,0,0},.01f,.1f,.01f);
+    assert(weight==0.f && TiltRecovery::timeConstant(weight)==3.f);
     auto noise=filterHorizontal({.04f,.025f,.3f});
     assert(noise.x==0 && noise.y==0 && noise.z==.3f);
     auto small=filterHorizontal({.1f,.02f,0});

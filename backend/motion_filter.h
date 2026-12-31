@@ -9,16 +9,54 @@ struct Vec3 {
 inline float motionNorm(Vec3 v) { return std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z); }
 inline Vec3 motionSub(Vec3 a, Vec3 b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
 
-// Legacy InputPlumber Go S centi-g and 0.05 degrees/s. Both sensors
-// must be rotated into the same right-handed frame, including screen-normal.
+// Go S virtual controller reports X lateral, Y toward the screen top/bottom,
+// Z normal to the screen in both observed scale formats. Map both sensors to
+// the renderer's Deck body axes with the same proper rotation. The nominal
+// count format was verified by a stationary flat pose and a controlled pitch.
+inline Vec3 goSBody(Vec3 v) { return {v.x,-v.z,v.y}; }
 inline Vec3 legacyAccel(float x, float y, float z) {
     constexpr float scale = .0980665f;
-    return {x*scale,-z*scale,y*scale};
+    return goSBody({x*scale,y*scale,z*scale});
 }
 inline Vec3 legacyGyro(float x, float y, float z) {
     constexpr float scale = .05f * 3.14159265358979323846f / 180.f;
-    return {x*scale,-z*scale,y*scale};
+    return goSBody({x*scale,y*scale,z*scale});
 }
+
+inline float motionSmooth(float low,float high,float value) {
+    const float t=std::clamp((value-low)/(high-low),0.f,1.f);
+    return t*t*(3.f-2.f*t);
+}
+inline Vec3 motionCross(Vec3 a,Vec3 b) {
+    return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+}
+
+// Faster gravity convergence only when angular motion actually changes the
+// gravity direction. A short, fading recovery avoids retaining a residual
+// after manual pitch/roll, without treating ordinary yaw or translation as a
+// new gravity estimate. Gates reduce the correction under strong acceleration
+// or when gyro and accelerometer disagree substantially. Independently tuned
+// on Go S traces; not a reconstruction of another motion-cue algorithm.
+class TiltRecovery {
+public:
+    float update(Vec3 predictedGravity,Vec3 angularRate,float relativeError,
+                 float separation,float dt) {
+        constexpr float duration=1.5f;
+        const float tilt=motionNorm(motionCross(predictedGravity,angularRate));
+        const float magnitudeGate=1.f-motionSmooth(.08f,.25f,relativeError);
+        const float separationGate=1.f-motionSmooth(.25f,.60f,separation);
+        const float movingWeight=motionSmooth(.15f,.60f,tilt)*magnitudeGate;
+        remaining_=std::max(0.f,remaining_-std::clamp(dt,0.f,.05f));
+        if(movingWeight>.6f && separationGate>0.f) remaining_=duration;
+        const float tail=motionSmooth(0.f,duration,remaining_)*
+            (1.f-motionSmooth(.08f,.18f,relativeError))*
+            (1.f-motionSmooth(.35f,.8f,motionNorm(angularRate)));
+        return std::max(movingWeight,tail)*separationGate;
+    }
+    static float timeConstant(float weight) {return 3.f-2.65f*std::clamp(weight,0.f,1.f);}
+private:
+    float remaining_=0.f;
+};
 
 // Learn a small zero-rate bias only across a stable gravity-direction window.
 // Bound it tightly so sustained actual turns cannot be calibrated away.
@@ -90,7 +128,7 @@ inline Vec3 filterHorizontal(Vec3 acceleration, float low=.06f, float high=.16f)
     const float gain=t*t*(3.f-2.f*t);
     return {acceleration.x*gain,acceleration.y*gain,acceleration.z};
 }
-// The legacy Go S controller exposes 0.01g acceleration increments.
+// Both observed Go S virtual formats quantize acceleration near 0.01g.
 // Averaging across ~120 ms suppresses the alternating quantization steps;
 // the gradual deadband below two counts avoids visibly integrating them.
 class LegacyHorizontalFilter {
