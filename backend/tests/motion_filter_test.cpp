@@ -76,5 +76,28 @@ int main() {
     assert(coarseMotion.x>.65f);
     for(int i=0;i<120;i++) coarseMotion=coarse.update({0.f,-.12f,0.f},.016f);
     assert(coarseMotion.x==0 && coarseMotion.y==0);
+    // Mild forward-only correction, symmetric for both yaw directions.
+    assert(turnForwardAllowance({0,0,1},{0,0,.15f})==0.f);
+    assert(turnForwardAllowance({0,0,1},{1,0,0})==0.f);
+    const float allowance=turnForwardAllowance({0,0,1},{0,0,1});
+    assert(allowance>.39f && allowance<.41f);
+    assert(allowance==turnForwardAllowance({0,0,1},{0,0,-1}));
+    assert(turnForwardAllowance({0,0,1},{0,0,3})<=.65f);
+    LegacyHorizontalFilter base, correctedFilter;
+    Vec3 b{}, c{};
+    for(int i=0;i<100;i++) {
+        b=base.update({.5f,1.4f,0.f},.016f);
+        c=correctedFilter.update({.5f,1.4f,0.f},.016f,allowance);
+    }
+    assert(std::fabs(b.x-c.x)<.0001f);
+    assert(c.y>.99f && c.y<1.01f); // large real forward signal remains
+    for(int i=0;i<100;i++) c=correctedFilter.update({.5f,-1.f,0.f},.016f,allowance);
+    assert(c.y<-.99f); // opposite sign unaffected
+    correctedFilter.reset();
+    for(int i=0;i<100;i++) c=correctedFilter.update({.5f,.3f,0.f},.016f,allowance);
+    assert(c.y==0.f && c.x>.49f); // plausible inward component only
+    correctedFilter.reset();
+    for(int i=0;i<100;i++) c=correctedFilter.update({.5f,.3f,0.f},.016f,0.f);
+    assert(c.y>.29f); // straight-line motion retained
     std::cout << "Motion filter tests passed\n";
 }

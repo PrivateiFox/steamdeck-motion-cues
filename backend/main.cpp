@@ -214,6 +214,7 @@ public:
     float gravityMagnitude() const { return gravity.magnitude; }
     float rotationRate() const { return lastGyroRate; }
     bool virtualGoS() const { return virtualInput; }
+    float turnAllowance() const { return forwardAllowance; }
 
 private:
     static constexpr float kCountsPerG = 16384.0f;
@@ -253,6 +254,7 @@ private:
     GyroBias virtualBias;
     GravityStartup gravityStartup;
     TiltRecovery tiltRecovery;
+    float forwardAllowance=0.f;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -276,6 +278,7 @@ private:
         virtualBias = {};
         gravityStartup = {};
         tiltRecovery = {};
+        forwardAllowance=0.f;
     }
 
     void scheduleRetry(double now) {
@@ -418,6 +421,8 @@ private:
         // A few degrees unexplained by the gyro is consistent with vehicle acceleration.
         const float separation = vecLength({measured.x - prior.x, measured.y - prior.y, measured.z - prior.z});
         const float gyroRate = vecLength(gyro);
+        forwardAllowance=virtualInput && virtualScale == VirtualScale::Deck
+            ? turnForwardAllowance(prior,gyro) : 0.f;
         lastGyroRate = gyroRate;
         const bool quiet = contiguous && accelMag > 0.f && gyroRate < kQuietGyro && separation < kAlignedSeparation;
         updateMagnitude(accelMag, quiet, dt);
@@ -750,7 +755,7 @@ int main(int argc, const char *argv[]) {
             lin = sampleSimulatedMotion(now - startTime);
         if (!ok) legacyHorizontal.reset();
         const Vec3 filtered = !ok ? Vec3{} :
-            input.virtualGoS() && !settings.simulateMotion ? legacyHorizontal.update(lin,dt) : filterHorizontal(lin);
+            input.virtualGoS() && !settings.simulateMotion ? legacyHorizontal.update(lin,dt,input.turnAllowance()) : filterHorizontal(lin);
         const float pax = filtered.x;
         const float pay = filtered.y;
         const float response = settings.response;

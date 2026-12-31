@@ -133,21 +133,35 @@ inline Vec3 filterHorizontal(Vec3 acceleration, float low=.06f, float high=.16f)
     const float gain=t*t*(3.f-2.f*t);
     return {acceleration.x*gain,acceleration.y*gain,acceleration.z};
 }
+// An off-axis handheld device experiences inward acceleration during
+// a turn. Cap the correction to a modest assumed lever arm; larger
+// forward/braking signals and the opposite direction remain visible.
+inline float turnForwardAllowance(Vec3 up, Vec3 gyro) {
+    const float rate=motionNorm(gyro);
+    if(rate<.20f) return 0.f;
+    const float yaw=std::fabs(up.x*gyro.x+up.y*gyro.y+up.z*gyro.z);
+    return std::min(.65f,.40f*yaw*yaw)*
+        motionSmooth(.20f,.45f,yaw)*motionSmooth(.70f,.90f,yaw/rate);
+}
 // Both observed Go S virtual formats quantize acceleration near 0.01g.
 // Averaging across ~120 ms suppresses the alternating quantization steps;
 // the gradual deadband below two counts avoids visibly integrating them.
 class LegacyHorizontalFilter {
 public:
-    Vec3 update(Vec3 lin, float dt) {
+    Vec3 update(Vec3 lin, float dt, float forwardAllowance=0.f) {
         const float gain=-std::expm1(-std::clamp(dt,0.f,.25f)/.12f);
         state_.x+=gain*(lin.x-state_.x);
         state_.y+=gain*(lin.y-state_.y);
         state_.z=lin.z;
-        return filterHorizontal(state_,.18f,.30f);
+        allowance_+=gain*(forwardAllowance-allowance_);
+        Vec3 filtered=filterHorizontal(state_,.18f,.30f);
+        if(filtered.y>0.f) filtered.y=std::max(0.f,filtered.y-allowance_);
+        return filtered;
     }
-    void reset(){state_={};}
+    void reset(){state_={};allowance_=0.f;}
 private:
     Vec3 state_{};
+    float allowance_=0.f;
 };
 inline float motionDrag(float horizontal) {
     const float t=std::clamp(horizontal/.08f,0.f,1.f);
