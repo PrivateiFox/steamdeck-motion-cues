@@ -43,12 +43,21 @@ int main() {
     for(int i=0;i<100;i++) assert(yaw.update(up,stable,{0,0,1},.01f,.1f,.01f)==0.f);
     for(int i=0;i<50;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
     assert(weight>.99f);
+    assert(yaw.fastWeight()>.99f);
+    assert(YawRecovery::fastTimeConstant(yaw.fastWeight())<.13f);
+    assert(YawRecovery::stopDrag(yaw.fastWeight())>11.9f);
+    assert(YawRecovery::stopDrag(0.f)==0.f);
+    // Slight ongoing angular motion excludes the brisk-stop path.
+    yaw.update(up,stable,{0,0,.08f},.01f,.1f,.01f);
+    assert(yaw.fastWeight()==0.f);
+    for(int i=0;i<50;i++) yaw.update(up,stable,{},.01f,.1f,.01f);
+    assert(yaw.fastWeight()>.99f);
     assert(yaw.update(up,stable,{},.12f,.1f,.01f)==0.f);
     assert(yaw.update(up,stable,{},.01f,.27f,.01f)==0.f);
     // Unstable accelerometer readings cannot qualify.
     for(int i=0;i<70;i++) assert(yaw.update(up,i%2?stable:Vec3{-.1f,0,.995f},{},.01f,.1f,.01f)==0.f);
     for(int i=0;i<350;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
-    assert(weight==0.f);
+    assert(weight==0.f && yaw.fastWeight()==0.f);
     auto noise=filterHorizontal({.04f,.025f,.3f});
     assert(noise.x==0 && noise.y==0 && noise.z==.3f);
     auto small=filterHorizontal({.1f,.02f,0});

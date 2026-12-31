@@ -66,6 +66,13 @@ private:
 // an IMU; bound the recovery window and reject large mismatches.
 class YawRecovery {
 public:
+    float fastWeight() const {return fastWeight_;}
+    static float fastTimeConstant(float weight) {
+        return 3.f-2.88f*std::clamp(weight,0.f,1.f);
+    }
+    static float stopDrag(float weight) {
+        return 12.f*std::clamp(weight,0.f,1.f);
+    }
     float update(Vec3 predicted, Vec3 measured, Vec3 gyro, float error,
                  float separation, float dt) {
         dt=std::clamp(dt,0.f,.05f);
@@ -81,20 +88,27 @@ public:
             turn_=std::max(0.f,turn_-dt);
         }
         if(remaining_<=0.f || rate>.09f || error>.055f || separation>.20f) {
-            quiet_=0.f;
+            quiet_=fastQuiet_=fastWeight_=0.f;
             return 0.f;
         }
         if(quiet_==0.f || motionNorm(motionSub(measured,anchor_))>.035f) {
             anchor_=measured;
-            quiet_=0.f;
+            quiet_=fastQuiet_=0.f;
         }
         quiet_+=dt;
+        // Stronger evidence of a stop enables brisk visual damping.
+        // Keep the existing slower recovery for less certain conditions.
+        if(rate<.065f && separation<.14f && error<.035f) fastQuiet_+=dt;
+        else fastQuiet_=0.f;
+        fastWeight_=motionSmooth(.18f,.30f,fastQuiet_)*
+            motionSmooth(0.f,.50f,remaining_)*
+            (1.f-motionSmooth(.10f,.14f,separation));
         return motionSmooth(.20f,.40f,quiet_)*
             motionSmooth(0.f,.50f,remaining_)*
             (1.f-motionSmooth(.14f,.20f,separation));
     }
 private:
-    float remaining_=0.f,turn_=0.f,quiet_=0.f;
+    float remaining_=0.f,turn_=0.f,quiet_=0.f,fastQuiet_=0.f,fastWeight_=0.f;
     Vec3 anchor_{};
 };
 
