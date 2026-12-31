@@ -230,6 +230,78 @@ async def _check_gamescope() -> bool:
         return False
 
 
+def _mangohud_config_active(config: str) -> bool | None:
+    """Read SteamOS's generated MangoApp setting, not process presence alone."""
+    preset = None
+    hidden = False
+    for line in config.splitlines():
+        line = line.partition("#")[0].strip()
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if key == "no_display":
+            if not sep or value.lower() in ("1", "true"):
+                hidden = True
+            elif value.lower() in ("0", "false"):
+                hidden = False
+            else:
+                return None
+        elif key == "preset" and sep:
+            preset = value
+    if hidden or preset == "0":
+        return False
+    if preset in ("-1", "1", "2", "3", "4"):
+        return True
+    return None
+
+
+def _detect_steam_mangohud(proc_root: Path = Path("/proc"), runtime_dir: Path | None = None) -> bool | None:
+    """Best effort, read-only: identify the live SteamOS MangoApp config.
+
+    Only check the current user's :0 MangoApp and the generated runtime file;
+    stale files from a prior Gamescope session and unknown layouts do not count.
+    Called only when Decky requests status, not on the renderer update loop.
+    """
+    uid = os.getuid()
+    runtime_dir = runtime_dir or Path(f"/run/user/{uid}")
+    states: set[bool] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid or (entry / "comm").read_text().strip() != "mangoapp":
+                continue
+            with (entry / "environ").open("rb") as stream:
+                data = stream.read(MAX_SETTINGS_BYTES + 1)
+            if len(data) > MAX_SETTINGS_BYTES:
+                continue
+            fields = dict(field.split(b"=", 1) for field in data.split(b"\0") if b"=" in field)
+            if fields.get(b"DISPLAY") not in (b":0", b":0.0"):
+                continue
+            raw = fields.get(b"MANGOHUD_CONFIGFILE")
+            if raw is None:
+                continue
+            path = Path(os.fsdecode(raw))
+            if (path.name != "mangohud.config" or not path.parent.name.startswith("gamescope.")
+                    or path.parent.parent != runtime_dir or path.resolve(strict=True) != path):
+                continue
+            if not path.is_file() or path.stat().st_uid != uid:
+                continue
+            with path.open("rb") as stream:
+                config = stream.read(MAX_SETTINGS_BYTES + 1)
+            if len(config) > MAX_SETTINGS_BYTES:
+                continue
+            state = _mangohud_config_active(config.decode("utf-8"))
+            if state is not None:
+                states.add(state)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return next(iter(states)) if len(states) == 1 else None
+
+
 class Plugin:
     def __init__(self) -> None:
         self.config = DEFAULT_SETTINGS.copy()
@@ -406,7 +478,9 @@ class Plugin:
     async def get_status(self) -> dict[str, bool | str | None]:
         async with self._lock:
             await self._reconcile()
-            return self._status()
+            status = self._status()
+        status["mangoHudActive"] = await asyncio.to_thread(_detect_steam_mangohud) if status["gameRunning"] else None
+        return status
 
     async def _main(self) -> None:
         async with self._lock:

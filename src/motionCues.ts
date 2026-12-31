@@ -83,6 +83,7 @@ interface Status {
     gameRunning: boolean
     enabled: boolean
     error: string | null
+    mangoHudActive?: boolean | null
 }
 
 export const backend = {

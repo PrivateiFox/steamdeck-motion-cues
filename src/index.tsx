@@ -30,6 +30,7 @@ const Content: FC = () => {
     const {gameRunning, settings, confirmed, settingsError} = useSyncExternalStore(subscribe, getSnapshot)
     const [hovered, setHovered] = useState<string | null>(null)
     const [rendererError, setRendererError] = useState<string | null>(null)
+    const [mangoHudActive, setMangoHudActive] = useState(false)
     const enabledOnServer = confirmed?.enabled ?? false
 
     useEffect(() => {
@@ -40,10 +41,16 @@ const Content: FC = () => {
             polling = true
             try {
                 const status = await backend.getStatus()
-                if (mounted) setRendererError(status.error)
+                if (mounted) {
+                    setRendererError(status.error)
+                    setMangoHudActive(status.mangoHudActive === true)
+                }
             } catch (error) {
                 console.error("Motion Cue Dots: failed to read renderer status", error)
-                if (mounted) setRendererError("Could not read renderer status.")
+                if (mounted) {
+                    setRendererError("Could not read renderer status.")
+                    setMangoHudActive(false)
+                }
             } finally {
                 polling = false
             }
@@ -105,6 +112,14 @@ const Content: FC = () => {
                     onChange={(checked) => saveSettings({enabled: checked})}
                 />
             </PanelSectionRow>
+
+            {gameRunning && mangoHudActive && (
+                <PanelSectionRow>
+                    <div role="status" style={{color: "#ffc83d", fontSize: "0.9em"}}>
+                        SteamOS Performance Overlay (MangoHud) is enabled. Showing it together with motion cues can significantly increase power draw. Turn the performance overlay off for better battery life.
+                    </div>
+                </PanelSectionRow>
+            )}
 
             {!gameRunning && (
                 <PanelSectionRow>

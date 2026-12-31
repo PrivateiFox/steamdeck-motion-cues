@@ -25,7 +25,7 @@ You need [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) insta
 4. Open the **Developer** page, choose **Install Plugin from ZIP File**, browse to the ZIP and confirm the install.
 5. Launch a game, open **Motion Cue Dots** from the Decky tab and turn on **Enable**. The toggle stays unavailable until a game is running, including when testing with **Simulate Motion**.
 
-To update, install a newer ZIP the same way. Your settings are kept. To remove the plugin, open Decky's settings, go to **Plugins** and choose **Uninstall** from the plugin's menu.
+To update, disable Motion Cue Dots first, then install a newer ZIP the same way. Your settings are kept. This avoids replacing a running renderer executable. To remove the plugin, open Decky's settings, go to **Plugins** and choose **Uninstall** from the plugin's menu.
 
 The plugin runs as the `deck` user and does not ask for root. Native Steam Deck input remains supported by the original HID reader. The Legion Go S prototype reads the InputPlumber virtual controller's HID reports without writing to the controller or changing SteamOS. The legacy InputPlumber 0.78.0 scaling was tested on a Go S; other variants and newer versions need additional validation. The release ships one native executable with GLFW 3.4 linked statically. SteamOS provides libc, libstdc++, OpenGL and X11, so no extra packages are needed.
 
@@ -40,6 +40,7 @@ journalctl -u plugin_loader -f
 ## Controls
 
 - **Enable** toggles the cue overlay for the current game.
+- A power warning is shown if the plugin detects SteamOS's built-in Performance Overlay (MangoHud) is enabled. In one Legion Go S static-scene test, the motion cues alone added about 0.2 W, but added about 3.8 W with MangoHud visible. Effects vary with hardware and workload. The plugin does not change MangoHud or Gamescope settings. Detection is best effort and does not cover separately injected MangoHud instances.
 - **Simulate Motion** uses a looping car-like motion pattern for testing.
 - **Idle Power Saving** (optional) destroys the native Gamescope overlay after motion and dot drift settle, and wakes on movement. It keeps sampling the IMU at a reduced 30 Hz while idle.
 - **Auto Vehicle Motion (Experimental)** (optional) activates cues on sustained moderate horizontal acceleration with limited rotation/vertical impact and holds the inference through short stops. This is a local IMU-only heuristic, not validated vehicle recognition; it may misclassify handheld motion or miss smooth travel. Both options default to off.
