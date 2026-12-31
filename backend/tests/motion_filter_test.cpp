@@ -19,6 +19,20 @@ int main() {
     auto upright=goSBody({0.f,-9.80665f,0.f});
     assert(flat.y>9.8f && flat.z==0.f);
     assert(upright.z<-9.8f && upright.y==0.f);
+    // A recorded clockwise roll gives negative raw gyro Z and makes
+    // raw gravity X more negative. The corrected gyro must predict that sign.
+    const Vec3 screenRoll=goSNominalGyro({0,0,-1});
+    assert(screenRoll.y<-.99f);
+    const Vec3 rollDerivative=motionCross({0,0,-1},screenRoll);
+    assert(rollDerivative.x<-.99f);
+    // The sign correction must not affect the previously verified pitch axis.
+    auto pitch=goSNominalGyro({1,0,0});
+    assert(pitch.x==1 && pitch.y==0 && pitch.z==0);
+    // In a tilted near-horizontal chair rotation the measured raw yaw
+    // rate (Y positive, Z negative) must align with gravity's opposite.
+    const auto up=goSBody({0,-.954f,-.30f});
+    const auto yaw=goSNominalGyro({0,.954f,-.30f});
+    assert(motionNorm(motionCross(up,yaw))<.001f);
     TiltRecovery recover;
     // Yaw around the gravity axis and pure translation do not trigger recovery.
     assert(recover.update({0,0,1},{0,0,1},.01f,.1f,.01f)==0.f);
@@ -32,32 +46,6 @@ int main() {
     assert(recover.update({0,1,0},{0,0,0},.01f,.7f,.01f)==0.f);
     for (int i=0;i<160;++i) weight=recover.update({0,1,0},{0,0,0},.01f,.1f,.01f);
     assert(weight==0.f && TiltRecovery::timeConstant(weight)==3.f);
-    // A quiet translator alone never arms the post-yaw correction.
-    YawRecovery yaw;
-    const Vec3 up{0,0,1}, stable{.1f,0,.995f};
-    for(int i=0;i<600;i++) assert(yaw.update(up,stable,{},.01f,.1f,.01f)==0.f);
-    // Pitch/roll alone also must not arm yaw recovery.
-    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{1,0,0},.01f,.1f,.01f)==0.f);
-    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{},.01f,.1f,.01f)==0.f);
-    // No correction while turning, but a stable stop can converge quickly.
-    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{0,0,1},.01f,.1f,.01f)==0.f);
-    for(int i=0;i<50;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
-    assert(weight>.99f);
-    assert(yaw.fastWeight()>.99f);
-    assert(YawRecovery::fastTimeConstant(yaw.fastWeight())<.13f);
-    assert(YawRecovery::stopDrag(yaw.fastWeight())>11.9f);
-    assert(YawRecovery::stopDrag(0.f)==0.f);
-    // Slight ongoing angular motion excludes the brisk-stop path.
-    yaw.update(up,stable,{0,0,.08f},.01f,.1f,.01f);
-    assert(yaw.fastWeight()==0.f);
-    for(int i=0;i<50;i++) yaw.update(up,stable,{},.01f,.1f,.01f);
-    assert(yaw.fastWeight()>.99f);
-    assert(yaw.update(up,stable,{},.12f,.1f,.01f)==0.f);
-    assert(yaw.update(up,stable,{},.01f,.27f,.01f)==0.f);
-    // Unstable accelerometer readings cannot qualify.
-    for(int i=0;i<70;i++) assert(yaw.update(up,i%2?stable:Vec3{-.1f,0,.995f},{},.01f,.1f,.01f)==0.f);
-    for(int i=0;i<350;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
-    assert(weight==0.f && yaw.fastWeight()==0.f);
     auto noise=filterHorizontal({.04f,.025f,.3f});
     assert(noise.x==0 && noise.y==0 && noise.z==.3f);
     auto small=filterHorizontal({.1f,.02f,0});

@@ -10,10 +10,15 @@ inline float motionNorm(Vec3 v) { return std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
 inline Vec3 motionSub(Vec3 a, Vec3 b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
 
 // Go S virtual controller reports X lateral, Y toward the screen top/bottom,
-// Z normal to the screen in both observed scale formats. Map both sensors to
-// the renderer's Deck body axes with the same proper rotation. The nominal
-// count format was verified by a stationary flat pose and a controlled pitch.
+// Z normal to the screen in both observed scale formats. Rotate the
+// accelerometer into the renderer's Deck body axes. Nominal gyro counts
+// have an additional Z sign discrepancy (see goSNominalGyro).
 inline Vec3 goSBody(Vec3 v) { return {v.x,-v.z,v.y}; }
+// The nominal virtual Go S gyro reports screen-normal rotation with the
+// opposite sign to its acceleration coordinate convention. Verified by
+// controlled clockwise roll, pitch and tilted chair yaw on the actual Go S.
+// Keep the separately observed legacy count path and native Deck untouched.
+inline Vec3 goSNominalGyro(Vec3 rate) { return goSBody({rate.x,rate.y,-rate.z}); }
 inline Vec3 legacyAccel(float x, float y, float z) {
     constexpr float scale = .0980665f;
     return goSBody({x*scale,y*scale,z*scale});
@@ -56,60 +61,6 @@ public:
     static float timeConstant(float weight) {return 3.f-2.65f*std::clamp(weight,0.f,1.f);}
 private:
     float remaining_=0.f;
-};
-
-
-// A substantial gravity-axis turn can leave a residual even when the sensor
-// becomes stationary. Permit a brief local re-alignment only after a turn,
-// a quiet gyro and a stable accelerometer direction near the expected norm.
-// Constant acceleration cannot be uniquely distinguished from gravity by
-// an IMU; bound the recovery window and reject large mismatches.
-class YawRecovery {
-public:
-    float fastWeight() const {return fastWeight_;}
-    static float fastTimeConstant(float weight) {
-        return 3.f-2.88f*std::clamp(weight,0.f,1.f);
-    }
-    static float stopDrag(float weight) {
-        return 12.f*std::clamp(weight,0.f,1.f);
-    }
-    float update(Vec3 predicted, Vec3 measured, Vec3 gyro, float error,
-                 float separation, float dt) {
-        dt=std::clamp(dt,0.f,.05f);
-        const float rate=motionNorm(gyro);
-        const float yaw=std::fabs(predicted.x*gyro.x+predicted.y*gyro.y+predicted.z*gyro.z);
-        remaining_=std::max(0.f,remaining_-dt);
-        if(yaw>.28f && yaw>.8f*rate) {
-            turn_+=yaw*dt;
-            if(turn_>.20f) remaining_=3.2f;
-        } else if(rate<.10f) {
-            turn_=0.f;
-        } else {
-            turn_=std::max(0.f,turn_-dt);
-        }
-        if(remaining_<=0.f || rate>.09f || error>.055f || separation>.20f) {
-            quiet_=fastQuiet_=fastWeight_=0.f;
-            return 0.f;
-        }
-        if(quiet_==0.f || motionNorm(motionSub(measured,anchor_))>.035f) {
-            anchor_=measured;
-            quiet_=fastQuiet_=0.f;
-        }
-        quiet_+=dt;
-        // Stronger evidence of a stop enables brisk visual damping.
-        // Keep the existing slower recovery for less certain conditions.
-        if(rate<.065f && separation<.14f && error<.035f) fastQuiet_+=dt;
-        else fastQuiet_=0.f;
-        fastWeight_=motionSmooth(.18f,.30f,fastQuiet_)*
-            motionSmooth(0.f,.50f,remaining_)*
-            (1.f-motionSmooth(.10f,.14f,separation));
-        return motionSmooth(.20f,.40f,quiet_)*
-            motionSmooth(0.f,.50f,remaining_)*
-            (1.f-motionSmooth(.14f,.20f,separation));
-    }
-private:
-    float remaining_=0.f,turn_=0.f,quiet_=0.f,fastQuiet_=0.f,fastWeight_=0.f;
-    Vec3 anchor_{};
 };
 
 // Learn a small zero-rate bias only across a stable gravity-direction window.

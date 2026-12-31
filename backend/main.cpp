@@ -214,7 +214,6 @@ public:
     float gravityMagnitude() const { return gravity.magnitude; }
     float rotationRate() const { return lastGyroRate; }
     bool virtualGoS() const { return virtualInput; }
-    float yawStopWeight() const { return virtualInput ? yawRecovery.fastWeight() : 0.f; }
 
 private:
     static constexpr float kCountsPerG = 16384.0f;
@@ -254,7 +253,6 @@ private:
     GyroBias virtualBias;
     GravityStartup gravityStartup;
     TiltRecovery tiltRecovery;
-    YawRecovery yawRecovery;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -278,7 +276,6 @@ private:
         virtualBias = {};
         gravityStartup = {};
         tiltRecovery = {};
-        yawRecovery = {};
     }
 
     void scheduleRetry(double now) {
@@ -299,7 +296,7 @@ private:
         if (virtualInput) {
             const Vec3 rate = virtualScale == VirtualScale::Legacy
                 ? legacyGyro(f.GyroX,f.GyroY,f.GyroZ)
-                : goSBody({f.GyroX*kGyroCountToRad,f.GyroY*kGyroCountToRad,f.GyroZ*kGyroCountToRad});
+                : goSNominalGyro({f.GyroX*kGyroCountToRad,f.GyroY*kGyroCountToRad,f.GyroZ*kGyroCountToRad});
             return virtualBias.update(rate,accel,dt);
         }
         return {
@@ -435,12 +432,9 @@ private:
         float directionTrust = 1.f - 0.97f * quietWeight * separationWeight * holdWeight;
         float directionTau = kDirectionTau;
         if (virtualInput) {
-            const float tilt = tiltRecovery.update(prior,gyro,relativeError,separation,dt);
-            const float yaw = yawRecovery.update(prior,measured,gyro,relativeError,separation,dt);
-            const float recovery = std::max(tilt,yaw);
+            const float recovery = tiltRecovery.update(prior,gyro,relativeError,separation,dt);
             directionTrust = std::max(directionTrust,recovery);
-            directionTau = std::min(TiltRecovery::timeConstant(recovery),
-                YawRecovery::fastTimeConstant(yawRecovery.fastWeight()));
+            directionTau = TiltRecovery::timeConstant(recovery);
         }
         const float gain = -std::expm1(-dt / directionTau) * magnitudeTrust * directionTrust;
         gravity.direction = withMagnitude(lerpVec(prior, measured, gain), 1.f, prior);
@@ -765,8 +759,7 @@ int main(int argc, const char *argv[]) {
         const float frameDt = clampf(dt, 0.f, 0.250f);
         const int steps = std::max(1, (int)std::ceil(frameDt / (1.f / 60.f)));
         const float stepDt = frameDt / steps;
-        const float stopDrag = ok && !settings.simulateMotion ? YawRecovery::stopDrag(input.yawStopWeight()) : 0.f;
-        const float drag = std::exp(-(motionDrag(std::hypot(pax,pay)) + stopDrag) * stepDt);
+        const float drag = std::exp(-motionDrag(std::hypot(pax,pay)) * stepDt);
         for (int step = 0; step < steps; ++step) {
             flowVelX = (flowVelX - pax * dotAccelGain * stepDt) * drag;
             flowVelY = (flowVelY + pay * dotAccelGain * stepDt) * drag;

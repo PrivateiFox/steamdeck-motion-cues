@@ -1,6 +1,6 @@
 {
   "name": "steamdeck-motion-cues",
-  "version": "1.1.0-go-s.11-quick-stop-test",
+  "version": "1.1.0-go-s.12-axis-test",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/matttt/steamdeck-motion-cues.git"
