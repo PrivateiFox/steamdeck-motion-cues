@@ -32,6 +32,23 @@ int main() {
     assert(recover.update({0,1,0},{0,0,0},.01f,.7f,.01f)==0.f);
     for (int i=0;i<160;++i) weight=recover.update({0,1,0},{0,0,0},.01f,.1f,.01f);
     assert(weight==0.f && TiltRecovery::timeConstant(weight)==3.f);
+    // A quiet translator alone never arms the post-yaw correction.
+    YawRecovery yaw;
+    const Vec3 up{0,0,1}, stable{.1f,0,.995f};
+    for(int i=0;i<600;i++) assert(yaw.update(up,stable,{},.01f,.1f,.01f)==0.f);
+    // Pitch/roll alone also must not arm yaw recovery.
+    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{1,0,0},.01f,.1f,.01f)==0.f);
+    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{},.01f,.1f,.01f)==0.f);
+    // No correction while turning, but a stable stop can converge quickly.
+    for(int i=0;i<100;i++) assert(yaw.update(up,stable,{0,0,1},.01f,.1f,.01f)==0.f);
+    for(int i=0;i<50;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
+    assert(weight>.99f);
+    assert(yaw.update(up,stable,{},.12f,.1f,.01f)==0.f);
+    assert(yaw.update(up,stable,{},.01f,.27f,.01f)==0.f);
+    // Unstable accelerometer readings cannot qualify.
+    for(int i=0;i<70;i++) assert(yaw.update(up,i%2?stable:Vec3{-.1f,0,.995f},{},.01f,.1f,.01f)==0.f);
+    for(int i=0;i<350;i++) weight=yaw.update(up,stable,{},.01f,.1f,.01f);
+    assert(weight==0.f);
     auto noise=filterHorizontal({.04f,.025f,.3f});
     assert(noise.x==0 && noise.y==0 && noise.z==.3f);
     auto small=filterHorizontal({.1f,.02f,0});

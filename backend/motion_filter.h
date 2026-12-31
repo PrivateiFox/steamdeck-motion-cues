@@ -58,6 +58,46 @@ private:
     float remaining_=0.f;
 };
 
+
+// A substantial gravity-axis turn can leave a residual even when the sensor
+// becomes stationary. Permit a brief local re-alignment only after a turn,
+// a quiet gyro and a stable accelerometer direction near the expected norm.
+// Constant acceleration cannot be uniquely distinguished from gravity by
+// an IMU; bound the recovery window and reject large mismatches.
+class YawRecovery {
+public:
+    float update(Vec3 predicted, Vec3 measured, Vec3 gyro, float error,
+                 float separation, float dt) {
+        dt=std::clamp(dt,0.f,.05f);
+        const float rate=motionNorm(gyro);
+        const float yaw=std::fabs(predicted.x*gyro.x+predicted.y*gyro.y+predicted.z*gyro.z);
+        remaining_=std::max(0.f,remaining_-dt);
+        if(yaw>.28f && yaw>.8f*rate) {
+            turn_+=yaw*dt;
+            if(turn_>.20f) remaining_=3.2f;
+        } else if(rate<.10f) {
+            turn_=0.f;
+        } else {
+            turn_=std::max(0.f,turn_-dt);
+        }
+        if(remaining_<=0.f || rate>.09f || error>.055f || separation>.20f) {
+            quiet_=0.f;
+            return 0.f;
+        }
+        if(quiet_==0.f || motionNorm(motionSub(measured,anchor_))>.035f) {
+            anchor_=measured;
+            quiet_=0.f;
+        }
+        quiet_+=dt;
+        return motionSmooth(.20f,.40f,quiet_)*
+            motionSmooth(0.f,.50f,remaining_)*
+            (1.f-motionSmooth(.14f,.20f,separation));
+    }
+private:
+    float remaining_=0.f,turn_=0.f,quiet_=0.f;
+    Vec3 anchor_{};
+};
+
 // Learn a small zero-rate bias only across a stable gravity-direction window.
 // Bound it tightly so sustained actual turns cannot be calibrated away.
 class GyroBias {

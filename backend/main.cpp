@@ -253,6 +253,7 @@ private:
     GyroBias virtualBias;
     GravityStartup gravityStartup;
     TiltRecovery tiltRecovery;
+    YawRecovery yawRecovery;
 
     struct GravityEstimate {
         Vec3 direction;
@@ -276,6 +277,7 @@ private:
         virtualBias = {};
         gravityStartup = {};
         tiltRecovery = {};
+        yawRecovery = {};
     }
 
     void scheduleRetry(double now) {
@@ -432,7 +434,9 @@ private:
         float directionTrust = 1.f - 0.97f * quietWeight * separationWeight * holdWeight;
         float directionTau = kDirectionTau;
         if (virtualInput) {
-            const float recovery = tiltRecovery.update(prior,gyro,relativeError,separation,dt);
+            const float tilt = tiltRecovery.update(prior,gyro,relativeError,separation,dt);
+            const float yaw = yawRecovery.update(prior,measured,gyro,relativeError,separation,dt);
+            const float recovery = std::max(tilt,yaw);
             directionTrust = std::max(directionTrust,recovery);
             directionTau = TiltRecovery::timeConstant(recovery);
         }
